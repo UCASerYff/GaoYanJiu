@@ -26,7 +26,8 @@ FIXTURE="$ROOT/Tests/ResearchOCRReturnInterop.swift"
     "$ROOT/Sources/ResearchOCRReturns.swift" "$FIXTURE" -o "$WORK/research"
 "${SWIFT[@]}" -D OCR_RETURN_PROVIDER_FIXTURE -framework ImageIO \
     "$PROVIDER/Sources/ScreenshotGaoActionModel.swift" "$PROVIDER/Sources/ScreenshotGaoActionTransport.swift" \
-    "$PROVIDER/Sources/ScreenshotGaoActionState.swift" "$PROVIDER/Sources/ScreenshotOCRReturn.swift" \
+    "$PROVIDER/Sources/ScreenshotGaoActionState.swift" "$PROVIDER/Sources/ScreenshotGaoOCRStaging.swift" \
+    "$PROVIDER/Sources/ScreenshotOCRReturn.swift" \
     "$PROVIDER/Sources/ScreenshotCore.swift" "$PROVIDER/Sources/ScreenshotMigration.swift" \
     "$PROVIDER/Sources/ScreenshotMigrationActivity.swift" "$PROVIDER/Sources/ScreenshotMigrationActivityReader.swift" \
     "$PROVIDER/Sources/ScreenshotMigrationHistoryPolicy.swift" \

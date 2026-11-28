@@ -167,7 +167,7 @@ struct ResearchEditedCopyImport {
 enum ResearchExchangeClientError: LocalizedError, Equatable {
     case invalidCapability, providerUnavailable(String), invalidParameters
     case invalidSelection, requiresLocalSelection, sourceChanged
-    case invalidSession, providerChanged, resultMismatch, invalidOCRMapping, invalidOCRCompletion
+    case invalidSession, providerChanged, resultMismatch, resultIntentConflict, invalidOCRMapping, invalidOCRCompletion
     case invalidEditResult, requestExpired, tooManyItems, alreadyImported, requiresTargetReview
 
     var errorDescription: String? {
@@ -181,6 +181,7 @@ enum ResearchExchangeClientError: LocalizedError, Equatable {
         case .invalidSession: return "找不到有效的本地交接记录；不会导入或覆盖原件。"
         case .providerChanged: return "此请求仍绑定旧提供方，不能改发给其他应用。请保留原会话，核对是否仍在处理后，从当前资料文件夹明确发起新请求。"
         case .resultMismatch: return "结果与待处理请求的目标、动作、来源声明或输入摘要不匹配。"
+        case .resultIntentConflict: return "本次 OCR 回传已绑定经过核验的内容和目标，请核对原交接记录后重新发起请求。"
         case .invalidOCRMapping: return "OCR 结果无法明确关联原件，或页码、坐标信息无效。请核对原件。"
         case .invalidOCRCompletion: return "OCR 含失败、取消或低置信度页，不能标记为全部完成。"
         case .invalidEditResult: return "外部编辑结果只能说明文档已打开。请重新选择保存的编辑副本后导入。"

@@ -48,6 +48,9 @@ class SQLiteInspectionTests(unittest.TestCase):
             with closing(sqlite3.connect(db)) as connection:
                 self.assertEqual(connection.execute("SELECT name FROM fixture").fetchall(), [("wal-only",)])
                 self.assertEqual(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0], 0)
+            # Some SQLite builds leave SHM after the synthetic writer closes.
+            # Remove that fixture sidecar before testing what the inspector creates.
+            Path(str(db) + "-shm").unlink(missing_ok=True)
             before = upgrade.inventory(root)
             self.assertEqual(upgrade.verify_sqlite_databases({"fixture": root}, {"fixture": before}), 1)
             self.assertEqual(upgrade.inventory(root), before)
