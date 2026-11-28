@@ -75,24 +75,6 @@ extension ReorderDropDelegate {
         )
     }
 
-    /// 项目列表。isEnabled 为 false 时（如搜索态）忽略拖动经过，保持既有 UX。
-    static func project(
-        targetID: String,
-        draggedID: Binding<String?>,
-        store: PaperStore,
-        isEnabled: Bool = true
-    ) -> ReorderDropDelegate {
-        ReorderDropDelegate(
-            targetID: targetID,
-            draggedID: draggedID,
-            move: { sourceID, targetID in
-                guard isEnabled else { return }
-                store.moveProject(sourceID: sourceID, before: targetID, persist: false)
-            },
-            persist: { store.save() }
-        )
-    }
-
     /// 文件夹内的资料库文件。isEnabled 为 false 时（标签排序/搜索/标签筛选态）忽略拖动经过。
     static func managedDocument(
         targetID: String,

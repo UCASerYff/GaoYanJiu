@@ -338,7 +338,8 @@ extension DocumentLibraryStore {
 
     var exchangeClient: ResearchExchangeClient {
         exchangeClientOverride ?? ResearchExchangeClient(exchangeRoot: ResearchExchangePaths.root,
-                                                          researchBundleID: ResearchExchangePaths.bundleID)
+                                                          researchBundleID: ResearchExchangePaths.bundleID,
+                                                          ocrArchiveRoot: LibraryPaths.managedDocuments)
     }
 
     // MARK: - 跨 App 交接动作发起与结果落地
@@ -464,6 +465,12 @@ extension DocumentLibraryStore {
                     throw ResearchDocumentImportError.versionConflict
                 }
                 try validateCompletedOCRReplay(completed, result: result, journal: journal)
+                if receipt.ocrArchive == nil, session.resultIntents?[manifest.requestID]?.semanticFingerprintV2 != nil {
+                    let evidence = try ocrArchiveEvidence(completed, result: result)
+                    _ = try client.markResultApplied(requestID: session.requestID, resultID: manifest.requestID,
+                                                     importedDocumentIDs: receipt.importedDocumentIDs,
+                                                     receiptID: receipt.receiptID, ocrArchive: evidence)
+                }
                 removePendingOCRResult(resultID: manifest.requestID)
             }
             return .init(documentIDs: receipt.importedDocumentIDs, importedCount: 0,
@@ -493,7 +500,24 @@ extension DocumentLibraryStore {
         // remains valid; otherwise stop before copying or creating a new job.
         let jobID: UUID
         var verifiedSelections: [ResearchVerifiedSelection] = []
-        if let boundID, try journal.job(requestID: boundID) != nil {
+        if let priorID = result.package.archivedOCRResultID {
+            // Borrowing files for preview never gives permission to build a new job.
+            // Reload the original approval and the completed journal at confirmation.
+            guard session.action == .ocrFiles, let receipt = session.appliedResults?[priorID],
+                  receipt.resultID == priorID, receipt.ocrArchive?.targetScope == targetScope,
+                  let intent = session.resultIntents?[priorID], receipt.receiptID == intent.jobID,
+                  receipt.manifestSHA256 == intent.manifestSHA256,
+                  session.resultManifestSHA256?[priorID] == receipt.manifestSHA256,
+                  let usedFingerprint = intent.semanticFingerprintV2, compatibleOCRFingerprints.contains(usedFingerprint),
+                  let priorJobID = UUID(uuidString: intent.jobID), boundID == nil || boundID == priorJobID,
+                  let priorJob = try journal.job(requestID: priorJobID), priorJob.stage == .completed,
+                  priorJob.outcome?.documentIDs == receipt.importedDocumentIDs else {
+                throw ResearchDocumentImportError.resultIntentConflict
+            }
+            try validateCompletedOCRReplay(priorJob, result: result, journal: journal)
+            ocrFingerprintV2 = usedFingerprint
+            jobID = priorJobID
+        } else if let boundID, try journal.job(requestID: boundID) != nil {
             if let currentFingerprintV2 = ocrFingerprintV2 {
                 if let stored = session.resultIntents?[manifest.requestID]?.semanticFingerprintV2 {
                     guard compatibleOCRFingerprints.contains(stored) else { throw ResearchDocumentImportError.resultIntentConflict }
@@ -660,8 +684,16 @@ extension DocumentLibraryStore {
                                           semanticFingerprintV2: ocrFingerprintV2)
             outcome = try await journal.submit(requestID: jobID, items: inputs)
         }
+        var archive: ResearchOCRArchiveEvidence?
+        if session.action == .ocrFiles, ocrFingerprintV2 != nil {
+            guard let completed = try journal.job(requestID: jobID), completed.stage == .completed,
+                  completed.outcome?.documentIDs == outcome.documentIDs else { throw ResearchDocumentImportError.versionConflict }
+            try validateCompletedOCRReplay(completed, result: result, journal: journal)
+            archive = try ocrArchiveEvidence(completed, result: result)
+        }
         _ = try client.markResultApplied(requestID: session.requestID, resultID: manifest.requestID,
-                                        importedDocumentIDs: outcome.documentIDs, receiptID: jobID.uuidString)
+                                         importedDocumentIDs: outcome.documentIDs, receiptID: jobID.uuidString,
+                                         ocrArchive: archive)
         if session.action == .ocrFiles { removePendingOCRResult(resultID: manifest.requestID) }
         pendingExchangeResultReview = nil
         exchangeFeedbackMessage = "交接已导入 \(outcome.importedCount) 项，原件已保留。"
@@ -715,6 +747,11 @@ extension DocumentLibraryStore {
                 ?? (frozenText.isEmpty ? nil : frozenText)
             guard current.contentText == indexed else { throw ResearchDocumentImportError.versionConflict }
         }
+    }
+
+    private func ocrArchiveEvidence(_ job: ImportJob, result: ResearchValidatedExternalResult) throws -> ResearchOCRArchiveEvidence {
+        .init(targetScope: try resultTargetScope(result, chosenFolder: nil),
+              relativePathsByItemID: Dictionary(uniqueKeysWithValues: job.items.map { ($0.id, $0.destinationRelativePath) }))
     }
 
     private func expectedState(for document: ManagedDocument, checksum: String) throws -> ResearchImportJournal.RecordState {

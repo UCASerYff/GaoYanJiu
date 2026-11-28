@@ -36,10 +36,10 @@ swiftc -swift-version 5 -parse-as-library -Onone -D RESEARCH_WIDGET_STORE_REGRES
 if nm -u "$TEST_BUNDLE/Contents/MacOS/ResearchIntegrationRegression" | /usr/bin/c++filt | /usr/bin/grep -E 'OBJC_CLASS_.*NSUserDefaults|Foundation.*UserDefaults'; then
     echo 'Unsafe test binary references real preferences'; exit 1
 fi
-for name in funding.readonly startup; do
+for name in legacy.readonly startup; do
     CASE_ROOT="$TEST_WORK/cases/$name/fixture.noindex"
     mkdir -p "$CASE_ROOT/Tmp" "$CASE_ROOT/Widget"
-    if [[ "$name" == funding.readonly ]]; then DATA_ROOT="$CASE_ROOT/Data"; mkdir -p "$DATA_ROOT"; else DATA_ROOT="$CASE_ROOT/fixtures/unusedData"; fi
+    if [[ "$name" == legacy.readonly ]]; then DATA_ROOT="$CASE_ROOT/Data"; mkdir -p "$DATA_ROOT"; else DATA_ROOT="$CASE_ROOT/fixtures/unusedData"; fi
     GAO_RESEARCH_DATA_DIR="$DATA_ROOT" GAOQINIANSAN_INTEGRATION_TEST=1 \
         GAO_WIDGET_STORE_TEST_ROOT="$CASE_ROOT" GAO_STARTUP_REGRESSION_ROOT="$CASE_ROOT/fixtures" TMPDIR="$CASE_ROOT/Tmp/" \
         "$TEST_BUNDLE/Contents/MacOS/ResearchIntegrationRegression" "$name"

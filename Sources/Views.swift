@@ -6,6 +6,12 @@ import UniformTypeIdentifiers
 struct ImportContext: Identifiable {
     let id = UUID()
     let publisher: PublisherDefinition?
+    let portalID: String?
+
+    init(publisher: PublisherDefinition?, portalID: String? = nil) {
+        self.publisher = publisher
+        self.portalID = portalID
+    }
 }
 
 struct ManualSubmissionContext: Identifiable {
@@ -227,7 +233,7 @@ struct ContentView: View {
         }
         .onChange(of: importContext?.id) { _ in
             guard let context = importContext else { return }
-            PortalImportWindow.shared.show(publisher: context.publisher, store: store, settings: settings)
+            PortalImportWindow.shared.show(publisher: context.publisher, portalID: context.portalID, store: store, settings: settings)
             importContext = nil
         }
         .sheet(item: $manualSubmissionContext) { context in
@@ -275,7 +281,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingPortalSheet) {
             SubmissionPortalPanel(
-                openPortal: { importContext = ImportContext(publisher: publisher(for: $0)) },
+                openPortal: { importContext = ImportContext(publisher: publisher(for: $0), portalID: $0.id) },
                 addPortal: { importContext = ImportContext(publisher: nil) },
                 deletePortal: { portal in
                     guard showingPortalSheet, portalToRemove == nil else { return }
@@ -292,6 +298,7 @@ struct ContentView: View {
         .confirmationDialog(AppLocalization.text("删除投稿门户？"), isPresented: Binding(get: { portalToRemove != nil }, set: { if !$0 { portalToRemove = nil } }), titleVisibility: .visible, presenting: portalToRemove) { portal in
             Button(AppLocalization.text("删除门户，保留论文"), role: .destructive) {
                 store.removePortal(portal)
+                PortalImportWindow.shared.close(portalID: portal.id, store: store)
                 portalToRemove = nil
             }
             Button(AppLocalization.text("取消"), role: .cancel) { portalToRemove = nil }
@@ -685,7 +692,7 @@ struct ContentView: View {
                             submissionList.frame(maxWidth: .infinity, maxHeight: .infinity)
                             if proxy.size.width >= 980 {
                                 SubmissionPortalPanel(
-                                    openPortal: { importContext = ImportContext(publisher: publisher(for: $0)) },
+                                    openPortal: { importContext = ImportContext(publisher: publisher(for: $0), portalID: $0.id) },
                                     addPortal: { importContext = ImportContext(publisher: nil) },
                                     deletePortal: { portalToRemove = $0 }
                                 ).frame(width: 250)
@@ -1510,19 +1517,27 @@ struct ImportSheetView: View {
     @EnvironmentObject private var store: PaperStore
     @Environment(\.closePortalWindow) private var dismiss
     @State private var selectedPublisher: PublisherDefinition?
+    @State private var selectedPortalID: String?
     @State private var urlPublisher: PublisherDefinition?
     @State private var customName = ""
     @State private var customURL = ""
 
-    init(initialPublisher: PublisherDefinition?) {
+    let lifetime: PortalImportLifetime
+    let onSelectionChanged: (PublisherDefinition?) -> Void
+
+    init(initialPublisher: PublisherDefinition?, portalID: String?, lifetime: PortalImportLifetime,
+         onSelectionChanged: @escaping (PublisherDefinition?) -> Void) {
         _selectedPublisher = State(initialValue: initialPublisher)
+        _selectedPortalID = State(initialValue: portalID)
+        self.lifetime = lifetime
+        self.onSelectionChanged = onSelectionChanged
     }
 
     var body: some View {
         Group {
             if let publisher = selectedPublisher {
-                PortalImporterView(publisher: publisher, store: store) {
-                    selectedPublisher = nil
+                PortalImporterView(publisher: publisher, connectedPortalID: selectedPortalID, store: store, lifetime: lifetime) {
+                    selectPublisher(nil)
                 }
             } else if let publisher = urlPublisher {
                 journalURLSetup(for: publisher)
@@ -1672,14 +1687,20 @@ struct ImportSheetView: View {
             customURL = ""
             urlPublisher = publisher
         } else {
-            selectedPublisher = publisher
+            selectPublisher(publisher)
         }
+    }
+
+    private func selectPublisher(_ publisher: PublisherDefinition?) {
+        selectedPortalID = nil
+        selectedPublisher = publisher
+        onSelectionChanged(publisher)
     }
 
     private func openJournalPortal(_ publisher: PublisherDefinition) {
         var url = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !url.contains("://") { url = "https://\(url)" }
-        selectedPublisher = PublisherDefinition(
+        selectPublisher(PublisherDefinition(
             id: publisher.id,
             name: publisher.name,
             kind: publisher.kind,
@@ -1687,7 +1708,7 @@ struct ImportSheetView: View {
             subtitle: publisher.subtitle,
             symbol: publisher.symbol,
             brands: publisher.brands
-        )
+        ))
         urlPublisher = nil
     }
 
@@ -1695,7 +1716,7 @@ struct ImportSheetView: View {
         var url = customURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if !url.contains("://") { url = "https://\(url)" }
         let name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
-        selectedPublisher = PublisherDefinition(
+        selectPublisher(PublisherDefinition(
             id: "custom-\(UUID().uuidString)",
             name: name.isEmpty ? (URL(string: url)?.host ?? AppLocalization.text("自定义投稿网站")) : name,
             kind: "generic",
@@ -1703,7 +1724,7 @@ struct ImportSheetView: View {
             subtitle: AppLocalization.text("自定义投稿网站"),
             symbol: "safari.fill",
             brands: URL(string: url)?.host ?? ""
-        )
+        ))
     }
 }
 
@@ -1713,15 +1734,21 @@ private struct PortalImporterView: View {
     @State private var showCredentialEditor = false
     let backAction: () -> Void
 
-    init(publisher: PublisherDefinition, store: PaperStore, backAction: @escaping () -> Void) {
-        _model = StateObject(wrappedValue: PortalBrowserModel(publisher: publisher, store: store))
+    init(publisher: PublisherDefinition, connectedPortalID: String?, store: PaperStore,
+         lifetime: PortalImportLifetime, backAction: @escaping () -> Void) {
+        _model = StateObject(wrappedValue: PortalBrowserModel(
+            publisher: publisher, connectedPortalID: connectedPortalID, store: store, lifetime: lifetime
+        ))
         self.backAction = backAction
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
-                Button(action: backAction) { Image(systemName: "chevron.left") }
+                Button {
+                    model.stop()
+                    backAction()
+                } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel(AppLocalization.text("返回出版商列表"))
                     .help(AppLocalization.text("返回出版商列表"))
                 Image(systemName: model.publisher.symbol)
@@ -1804,7 +1831,7 @@ private struct PortalImporterView: View {
                 .help(model.credentialMessage.isEmpty ? AppLocalization.text("账号密码仅保存在 macOS 钥匙串") : model.credentialMessage)
                 Button(AppLocalization.text("立即导入")) { model.importCurrentPage() }
                     .buttonStyle(.borderedProminent).tint(AppTheme.accent)
-                    .disabled(model.isExtracting)
+                    .disabled(model.isExtracting || model.isLoading)
             }
             .padding(12)
             .background(.bar)

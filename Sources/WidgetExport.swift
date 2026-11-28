@@ -24,24 +24,12 @@ enum ResearchWidgetProjection {
     static func make(library: PersistedLibrary, source: ResearchWidgetStorage.FileValue,
                      previous: ResearchWidgetSnapshot?, english: Bool, now: Date) -> ResearchWidgetSnapshot {
         let works = library.existingWorks
-        let categories = ExistingWorkType.allCases.flatMap { type -> [ResearchWidgetSnapshot.Count] in
-            if type == .patent {
-                var result = PatentType.allCases.map { subtype in
-                    ResearchWidgetSnapshot.Count(id: "patent-\(subtype.rawValue)", label: subtype.title,
-                        count: works.filter { $0.type == .patent && $0.patentType == subtype }.count)
-                }
-                result.append(.init(id: "patent-unspecified", label: english ? "Other patents" : "未细分专利",
-                                    count: works.filter { $0.type == .patent && $0.patentType == nil }.count))
-                return result.filter { $0.count > 0 }
-            }
-            let count = works.filter { $0.type == type }.count
-            return count == 0 ? [] : [.init(id: type.rawValue, label: type.title, count: count)]
+        let categories = ExistingWorkAnalytics.categories(for: works).map {
+            ResearchWidgetSnapshot.Count(id: $0.id, label: $0.label, count: $0.count)
         }
-        var authors = AuthorPosition.allCases.map { position in
-            ResearchWidgetSnapshot.Count(id: position.rawValue, label: position.title, count: works.filter { $0.authorPosition == position }.count)
+        let authors = ExistingWorkAnalytics.authorship(for: works, includeEmpty: true, english: english).map {
+            ResearchWidgetSnapshot.Count(id: $0.id, label: $0.label, count: $0.count)
         }
-        let unassigned = works.filter { $0.authorPosition == nil }.count
-        if unassigned > 0 { authors.append(.init(id: "unassigned", label: english ? "Unassigned" : "未填写", count: unassigned)) }
         let papers = library.papers.filter { !$0.hidden }.map { p in
             ResearchWidgetSnapshot.Paper(id: p.id, title: p.title, number: p.manuscriptID, since: p.statusSince,
                                          terminal: SubmissionStatusClassifier.isTerminal(p.status))

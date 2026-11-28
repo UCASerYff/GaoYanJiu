@@ -117,8 +117,7 @@ enum LibraryLoadResult {
     case loaded(
         library: PersistedLibrary,
         originalVersion: Int,
-        migratedLegacyDirectory: Bool,
-        migrationBackupError: Error?
+        migratedLegacyDirectory: Bool
     )
     /// Legacy adapter result; callers must treat absence as unavailable, never as a new library.
     case empty
@@ -129,16 +128,15 @@ enum LibraryLoadResult {
 }
 
 enum LibraryLoadFailureReason: String {
-    case missing, unreadable, corrupted, futureVersion, migrationBackupFailed
+    case missing, unreadable, corrupted, futureVersion
 }
 
 enum LibraryPersistenceError: LocalizedError {
-    case missing, invalidStructure, backupFailed(Error), initializationNotAllowed, changedSinceRead, futureVersion(Int), readRequired
+    case missing, invalidStructure, initializationNotAllowed, changedSinceRead, futureVersion(Int), readRequired
     var errorDescription: String? {
         switch self {
         case .missing: return "资料库文件缺失；请恢复原资料，不能自动新建空库。"
         case .invalidStructure: return "资料库结构不完整；原文件已原位保留。"
-        case .backupFailed(let error): return "升级前安全备份失败，已暂停迁移和保存：\(error.localizedDescription)"
         case .initializationNotAllowed: return "发现既有资料或备份线索，不能创建新资料库；请恢复原资料。"
         case .changedSinceRead: return "磁盘资料库已改变，请重新读取后再保存；原文件未被覆盖。"
         case .futureVersion(let version): return "资料库版本 \(version) 高于当前应用支持的版本，原文件保持不变。"
@@ -228,8 +226,7 @@ final class DiskLibraryRepository: LibraryRepository {
             return .loaded(
                 library: library,
                 originalVersion: originalVersion,
-                migratedLegacyDirectory: migratedLegacyDirectory,
-                migrationBackupError: nil
+                migratedLegacyDirectory: migratedLegacyDirectory
             )
         } catch {
             if case LibraryPersistenceError.futureVersion(let version) = error { return .futureVersion(version) }

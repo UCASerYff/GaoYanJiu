@@ -105,6 +105,18 @@ enum PortalError: LocalizedError {
 }
 
 @MainActor
+final class PortalImportLifetime {
+    private(set) var isActive = true
+    fileprivate weak var browser: PortalBrowserModel?
+    var onBrowserDetached: (() -> Void)?
+
+    func invalidate() {
+        isActive = false
+        browser?.stop()
+    }
+}
+
+@MainActor
 final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let publisher: PublisherDefinition
     let webView: WKWebView
@@ -121,22 +133,32 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
     @Published var credentialMessage = ""
 
     private let store: PaperStore
+    private var connectedPortalID: String?
+    private let openedAtGeneration: Int
+    private let lifetime: PortalImportLifetime
+    private var isActive = true
     private var credentialScopeURL: String
     private var lastImportedSignature: Data?
     private var scanTimer: Timer?
     private var navigationGeneration = 0
+    private var currentNavigation: WKNavigation?
     private var pendingCredentialLogin = false
     private var activeCredential: PortalCredential?
     private var credentialLoginAttempt = 0
     private var didTrySavedLoginURL = false
 
-    init(publisher: PublisherDefinition, store: PaperStore) {
+    init(publisher: PublisherDefinition, connectedPortalID: String?, store: PaperStore, lifetime: PortalImportLifetime) {
         self.publisher = publisher
         self.store = store
+        self.connectedPortalID = connectedPortalID
+        self.openedAtGeneration = store.portalRemovalGeneration
+        self.lifetime = lifetime
         self.address = publisher.url
         self.credentialScopeURL = publisher.url
         self.webView = ExtractorRuntime.configuredWebView()
         super.init()
+        guard lifetime.isActive else { return }
+        lifetime.browser = self
         webView.navigationDelegate = self
         webView.uiDelegate = self
         refreshCredentialAvailability()
@@ -147,20 +169,43 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
                 self?.importCurrentPage(userInitiated: false)
             }
         }
-        loadAddress()
+        loadAddress(keepPortalBinding: true)
     }
 
     deinit {
         scanTimer?.invalidate()
     }
 
-    func loadAddress() {
+    func stop() {
+        isActive = false
+        scanTimer?.invalidate()
+        pendingCredentialLogin = false
+        activeCredential = nil
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+    }
+
+    func loadAddress(keepPortalBinding: Bool = false) {
         var value = address.trimmingCharacters(in: .whitespacesAndNewlines)
         if !value.contains("://") { value = "https://\(value)" }
         guard let url = URL(string: value), let scheme = url.scheme, ["http", "https"].contains(scheme) else {
             statusMessage = PortalError.invalidAddress.localizedDescription
             return
         }
+        // An address entered for another journal starts an unbound import.
+        // Redirects and ordinary in-page navigation retain the selected account.
+        if !keepPortalBinding, let connectedPortalID,
+           let portal = store.portals.first(where: { $0.id == connectedPortalID }) {
+            let identity = PaperStore.portalIdentity(for: url.absoluteString, kind: publisher.kind)
+            let savedPage = PaperStore.portalIdentity(for: portal.url, kind: publisher.kind)
+            let displayedPage = webView.url.map { PaperStore.portalIdentity(for: $0.absoluteString, kind: publisher.kind) }
+            if identity != portal.identity, identity != savedPage, identity != displayedPage {
+                self.connectedPortalID = nil
+                lifetime.onBrowserDetached?()
+            }
+        }
+        navigationGeneration += 1
         address = url.absoluteString
         credentialScopeURL = url.absoluteString
         refreshCredentialAvailability()
@@ -233,8 +278,16 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
     }
 
+    private func allowsImport(from url: String) -> Bool {
+        isActive && lifetime.isActive && store.allowsPortalImport(
+            publisher: publisher, connectedPortalID: connectedPortalID,
+            openedAtGeneration: openedAtGeneration, pageURL: url
+        )
+    }
+
     func importCurrentPage(userInitiated: Bool = true) {
-        guard !isExtracting, userInitiated || canAutomaticallyImport else { return }
+        guard !isExtracting, !isLoading, let pageURL = webView.url,
+              allowsImport(from: pageURL.absoluteString), userInitiated || canAutomaticallyImport else { return }
         isExtracting = true
         if userInitiated { statusMessage = AppLocalization.text("正在读取当前页面…") }
 
@@ -242,7 +295,8 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         ExtractorRuntime.extract(from: webView, publisher: publisher) { [weak self] result in
             guard let self else { return }
             self.isExtracting = false
-            guard self.navigationGeneration == generation,
+            guard self.navigationGeneration == generation, self.webView.url == pageURL,
+                  self.allowsImport(from: pageURL.absoluteString),
                   userInitiated || self.canAutomaticallyImport else { return }
             switch result {
             case .success(let extraction) where !extraction.papers.isEmpty:
@@ -251,7 +305,10 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
                 var signature = Data(extraction.url.utf8)
                 signature.append((try? encoder.encode(extraction.papers)) ?? Data())
                 if !userInitiated, signature == self.lastImportedSignature { return }
-                let outcome = self.store.merge(extraction, publisher: self.publisher)
+                guard let outcome = self.store.mergePortalImport(
+                    extraction, publisher: self.publisher, connectedPortalID: self.connectedPortalID,
+                    openedAtGeneration: self.openedAtGeneration
+                ) else { return }
                 if outcome.importedCount > 0 { self.lastImportedSignature = signature }
                 self.importedCount = outcome.importedCount
                 self.changedCount = outcome.changedCount
@@ -275,11 +332,13 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        currentNavigation = navigation
         isLoading = true
         navigationGeneration += 1
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard navigation === currentNavigation else { return }
         isLoading = false
         address = webView.url?.absoluteString ?? address
         navigationGeneration += 1
@@ -287,7 +346,8 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         refreshCredentialAvailability()
         if pendingCredentialLogin, let credential = activeCredential ?? savedCredential {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, self.pendingCredentialLogin else { return }
+                guard let self, self.isActive, self.lifetime.isActive, self.pendingCredentialLogin,
+                      self.navigationGeneration == generation else { return }
                 self.performCredentialLogin(credential)
             }
         }
@@ -305,6 +365,12 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
+        self.webView(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard navigation === currentNavigation else { return }
+        navigationGeneration += 1
         isLoading = false
         statusMessage = AppLocalization.format("网页无法打开：%@", error.localizedDescription)
     }
@@ -433,7 +499,7 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
     }
 
     private func performCredentialLogin(_ credential: PortalCredential) {
-        guard pendingCredentialLogin else { return }
+        guard isActive, lifetime.isActive, pendingCredentialLogin else { return }
         credentialLoginAttempt += 1
         let script = """
         const visible = (element) => {
@@ -513,7 +579,7 @@ final class PortalBrowserModel: NSObject, ObservableObject, WKNavigationDelegate
             in: nil,
             in: .page
         ) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.isActive, self.lifetime.isActive else { return }
             switch result {
             case .success(let value):
                 let stage = value as? String ?? "none"
@@ -619,6 +685,17 @@ final class PortalRefreshCoordinator {
         advance()
     }
 
+    func removePortal(withID id: String) {
+        let previousCount = queue.count
+        queue.removeAll { $0.id == id }
+        total -= previousCount - queue.count
+        guard activeLoader?.portalID == id else { return }
+        activeLoader?.cancel()
+        activeLoader = nil
+        total -= 1
+        advance()
+    }
+
     private func advance() {
         guard !queue.isEmpty else {
             completion?(failures)
@@ -647,13 +724,48 @@ final class PortalRefreshCoordinator {
     }
 }
 
+struct PortalRefreshAttempts {
+    struct Attempt: Equatable {
+        let generation: Int
+        let isLast: Bool
+    }
+
+    private(set) var generation = 0
+    private var running = false
+    private var pending: Attempt?
+
+    mutating func navigationChanged() {
+        generation += 1
+        pending = nil
+    }
+
+    mutating func begin(_ attempt: Attempt) -> Bool {
+        guard attempt.generation == generation else { return false }
+        guard !running else {
+            if pending?.isLast != true { pending = attempt }
+            return false
+        }
+        running = true
+        return true
+    }
+
+    mutating func complete(_ attempt: Attempt) -> (isCurrent: Bool, next: Attempt?) {
+        running = false
+        defer { pending = nil }
+        return (attempt.generation == generation, pending)
+    }
+}
+
 @MainActor
 private final class PortalHeadlessLoader: NSObject, WKNavigationDelegate {
     private let portal: PortalAccount
     private let webView: WKWebView
     private let completion: (Result<ExtractionResult, Error>) -> Void
     private var finished = false
-    private var generation = 0
+    private var currentNavigation: WKNavigation?
+    private var attempts = PortalRefreshAttempts()
+
+    var portalID: String { portal.id }
 
     init(portal: PortalAccount, completion: @escaping (Result<ExtractionResult, Error>) -> Void) {
         self.portal = portal
@@ -674,13 +786,18 @@ private final class PortalHeadlessLoader: NSObject, WKNavigationDelegate {
         }
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        currentNavigation = navigation
+        attempts.navigationChanged()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        generation += 1
-        let currentGeneration = generation
+        guard !finished, navigation === currentNavigation else { return }
+        let generation = attempts.generation
         for (index, delay) in [1.5, 4.0, 8.0, 13.0].enumerated() {
+            let attempt = PortalRefreshAttempts.Attempt(generation: generation, isLast: index == 3)
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, !self.finished, self.generation == currentGeneration else { return }
-                self.attempt(isLast: index == 3)
+                self?.extract(attempt)
             }
         }
     }
@@ -690,29 +807,45 @@ private final class PortalHeadlessLoader: NSObject, WKNavigationDelegate {
         didFailProvisionalNavigation navigation: WKNavigation!,
         withError error: Error
     ) {
+        self.webView(webView, didFail: navigation, withError: error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard navigation === currentNavigation else { return }
         finish(.failure(error))
     }
 
-    private func attempt(isLast: Bool) {
+    private func extract(_ attempt: PortalRefreshAttempts.Attempt) {
+        guard !finished, attempts.begin(attempt) else { return }
+        let pageURL = webView.url
         ExtractorRuntime.extract(from: webView, publisher: portal.publisher) { [weak self] result in
             guard let self, !self.finished else { return }
-            switch result {
-            case .success(let extraction) where !extraction.papers.isEmpty:
-                self.finish(.success(extraction))
-            case .failure(let error) where isLast:
-                self.finish(.failure(error))
-            case .success where isLast:
-                self.finish(.failure(PortalError.noPapers))
-            default:
-                break
+            let completion = self.attempts.complete(attempt)
+            if completion.isCurrent, self.webView.url == pageURL {
+                switch result {
+                case .success(let extraction) where !extraction.papers.isEmpty:
+                    self.finish(.success(extraction))
+                case .failure(let error) where attempt.isLast:
+                    self.finish(.failure(error))
+                case .success where attempt.isLast:
+                    self.finish(.failure(PortalError.noPapers))
+                default:
+                    break
+                }
             }
+            if let next = completion.next { self.extract(next) }
         }
     }
 
     private func finish(_ result: Result<ExtractionResult, Error>) {
         guard !finished else { return }
-        finished = true
-        webView.stopLoading()
+        cancel()
         completion(result)
+    }
+
+    func cancel() {
+        finished = true
+        webView.navigationDelegate = nil
+        webView.stopLoading()
     }
 }

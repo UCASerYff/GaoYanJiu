@@ -105,7 +105,7 @@ struct StandaloneApp: App {
         .defaultSize(width:1380,height:860)
         .handlesExternalEvents(matching:["*"])
         .commands {
-            CommandGroup(after:.newItem) { Button("新增成果") {post("appCreateRecord")}.keyboardShortcut("n");Button("搜索") {post("appFocusSearch")}.keyboardShortcut("f");Button("刷新投稿") {post("appRefreshSubmissions")} }
+            ResearchMenuCommands()
         }
         MenuBarExtra {
             Button("打开搞研究", action: showMainWindow)

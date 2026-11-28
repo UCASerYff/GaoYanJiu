@@ -120,10 +120,11 @@ struct ResearchExchangeClientsRegression {
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: root) }
         let mailbox = ResearchOCRReturns(root: root.appendingPathComponent("GaoSeries/GaoAction/OcrReturns-v1", isDirectory: true))
+        let archives = root.appendingPathComponent("ManagedDocuments", isDirectory: true)
         var clockOffset: TimeInterval = 0
         let client = ResearchExchangeClient(exchangeRoot: root.appendingPathComponent("Exchange"), researchBundleID: researchID,
                                             providerLookup: { _ in nil }, clock: { Date().addingTimeInterval(clockOffset) },
-                                            ocrReturns: mailbox)
+                                            ocrReturns: mailbox, ocrArchiveRoot: archives)
         let original = root.appendingPathComponent("synthetic.png")
         let originalData = Data("synthetic input".utf8)
         try write(originalData, to: original)
@@ -225,11 +226,13 @@ struct ResearchExchangeClientsRegression {
         try write(Data([0xef, 0xbb, 0xbf]) + ticketBytes, to: ticketURL)
         try fails("BOM in the fixed ticket") { _ = try client.receiveReturnedOCR(requestID: request.requestID) }
         try write(ticketBytes, to: ticketURL)
+        let manualCopy = try client.receiveResult(at: destination)
         guard let accepted = try client.receiveReturnedOCR(requestID: request.requestID) else {
             throw ResearchExchangeClientError.invalidSession
         }
-        try expect(!accepted.businessApplied && !accepted.duplicate && accepted.ocrOutputs.count == 2,
-                   "verified outputs enter private review without applying")
+        try expect(!accepted.businessApplied && accepted.duplicate && accepted.ocrOutputs.count == 2 &&
+                   accepted.package.stagingDirectory == manualCopy.package.stagingDirectory,
+                   "manual and automatic intake share the exact stage without applying")
         try expect(try client.receiveReturnedOCR(requestID: request.requestID)?.duplicate == true,
                    "same result reuses its private staging")
         var rewrap = accepted
@@ -242,10 +245,84 @@ struct ResearchExchangeClientsRegression {
                    client.compatibleOCRFingerprintsV2(rewrap, targetScope: "folder", current: canonical) ==
                    client.compatibleOCRFingerprintsV2(accepted, targetScope: "folder", current: canonical),
                    "same OCR result deduplicates across transport hash changes and legacy V2")
-        try fm.removeItem(at: destination)
+        rewrappedManifest.requestID = UUID().uuidString
+        let renewed = try GaoActionPackageWriter().write(
+            manifest: rewrappedManifest,
+            files: Dictionary(uniqueKeysWithValues: accepted.package.stagedItems.map { ($0.item.id, $0.url) }),
+            outgoingRoot: root.appendingPathComponent("Renewed"))
+        let second = try client.receiveResult(at: renewed)
+        try expect(second.package.stagingDirectory == accepted.package.stagingDirectory,
+                   "equivalent new result UUID shares the already verified payload")
+        var replayTemplate = rewrappedManifest
+        replayTemplate.requestID = UUID().uuidString
+        let afterCommit = try GaoActionPackageWriter().write(
+            manifest: replayTemplate,
+            files: Dictionary(uniqueKeysWithValues: accepted.package.stagedItems.map { ($0.item.id, $0.url) }),
+            outgoingRoot: root.appendingPathComponent("AfterCommit"))
+        let input = try JSONDecoder().decode(GaoActionManifest.self, from: rawRequest).items[0]
+        let outgoingCopy = request.packageURL.appendingPathComponent(input.relativePath)
+        try expect(fm.fileExists(atPath: outgoingCopy.path) && fm.fileExists(atPath: ticketURL.path),
+                   "active provider request keeps its copy and ticket")
         clockOffset = 125
+        _ = try client.ocrReturnSessions()
+        try expect(!fm.fileExists(atPath: outgoingCopy.path) && !fm.fileExists(atPath: ticketURL.path) &&
+                   fm.fileExists(atPath: rawRequestURL.path) && fm.fileExists(atPath: destination.path),
+                   "expiry retires Research's request copy and ticket while preserving request evidence and provider result")
+        try fm.removeItem(at: destination)
         try expect(try client.stagedReturnedOCR(requestID: request.requestID)?.ocrOutputs.count == 2,
                    "locally accepted review survives the original expired transport")
+        try expect(try client.stagedOCR(requestID: request.requestID, resultID: rewrappedManifest.requestID)?.ocrOutputs.count == 2,
+                   "admitted manual review survives expiry without the original sender slot")
+        let derivedIDs = accepted.package.stagedItems.map { _ in UUID().uuidString }
+        var archivedNames: [String: String] = [:]
+        for (item, derivedID) in zip(accepted.package.stagedItems, derivedIDs) {
+            let relative = "literature/synthetic-folder/\(derivedID).\(item.url.pathExtension)"
+            let archived = archives.appendingPathComponent(relative)
+            try write(Data(contentsOf: item.url), to: archived)
+            archivedNames[item.item.id] = relative
+        }
+        let evidence = ResearchOCRArchiveEvidence(targetScope: "folder", relativePathsByItemID: archivedNames)
+        let jobID = UUID().uuidString
+        try client.recordResultIntent(requestID: request.requestID, resultID: accepted.package.manifest.requestID,
+                                      jobID: UUID(uuidString: jobID)!, semanticFingerprintV2: canonical)
+        _ = try client.markResultApplied(requestID: request.requestID, resultID: accepted.package.manifest.requestID,
+                                         importedDocumentIDs: derivedIDs, receiptID: jobID, ocrArchive: evidence)
+        try expect(accepted.package.stagedItems.allSatisfy { fm.fileExists(atPath: $0.url.path) },
+                   "a pending equivalent envelope protects shared files on the first confirmation")
+        try client.recordResultIntent(requestID: request.requestID, resultID: rewrappedManifest.requestID,
+                                      jobID: UUID(uuidString: jobID)!, semanticFingerprintV2: canonical)
+        _ = try client.markResultApplied(requestID: request.requestID, resultID: rewrappedManifest.requestID,
+                                         importedDocumentIDs: derivedIDs, receiptID: jobID)
+        try expect(accepted.package.stagedItems.allSatisfy { fm.fileExists(atPath: $0.url.path) },
+                   "legacy confirmed receipt without archive evidence keeps its prior source bytes")
+        _ = try client.markResultApplied(requestID: request.requestID, resultID: rewrappedManifest.requestID,
+                                         importedDocumentIDs: derivedIDs, receiptID: jobID, ocrArchive: evidence)
+        try expect(accepted.package.stagedItems.allSatisfy { !fm.fileExists(atPath: $0.url.path) },
+                   "the last durable receipt releases the staged payloads")
+
+        let afterManifest = afterCommit.appendingPathComponent("manifest.json")
+        var fresh = try JSONDecoder().decode(GaoActionManifest.self, from: Data(contentsOf: afterManifest))
+        let stamp = Date().addingTimeInterval(clockOffset)
+        fresh.createdAt = GaoActionISO8601.string(stamp)
+        fresh.expiresAt = GaoActionISO8601.string(stamp.addingTimeInterval(120))
+        try write(JSONEncoder().encode(fresh), to: afterManifest)
+        let incoming = client.exchangeRoot.appendingPathComponent("Incoming")
+        let priorDirectories = try fm.contentsOfDirectory(atPath: incoming.path).sorted()
+        let replayed = try client.receiveResult(at: afterCommit)
+        try expect(!replayed.businessApplied && replayed.package.archivedOCRResultID != nil &&
+                   Set(replayed.package.stagedItems.map(\.url)) == Set(archivedNames.values.map { archives.appendingPathComponent($0) }) &&
+                   (try fm.contentsOfDirectory(atPath: incoming.path).sorted()) == priorDirectories &&
+                   accepted.package.stagedItems.allSatisfy { !fm.fileExists(atPath: $0.url.path) },
+                   "fresh equivalent envelope validates and reviews from archive without materializing another payload")
+        try expect(try client.stagedOCR(requestID: request.requestID, resultID: fresh.requestID)?.ocrOutputs.count == 2,
+                   "archived review is durable without retained transport bytes")
+        let missingPath = replayed.package.stagedItems[0].url
+        try fm.removeItem(at: missingPath)
+        try fails("missing committed bytes do not fall back to transport staging") {
+            _ = try client.receiveResult(at: afterCommit)
+        }
+        try expect(try fm.contentsOfDirectory(atPath: incoming.path).sorted() == priorDirectories,
+                   "invalid committed evidence does not restore a previously removed artifact")
         try expect(try Data(contentsOf: original) == originalData, "original source remains unchanged")
         print("OCR fixed return contract fixture passed")
     }

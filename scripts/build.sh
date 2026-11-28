@@ -24,7 +24,8 @@ python3 "$ROOT/scripts/pack_icon.py" "$BUILD/icon.iconset" "$APP/Contents/Resour
 /bin/bash "$ROOT/scripts/compile_host.sh" "$BUILD" "$APP/Contents/MacOS/AcademicAchievementManager"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AcademicAchievementManagerIcon.png" "$APP/Contents/Resources/"
-cp "$ROOT/Resources/GaoCapabilities.json" "$APP/Contents/Resources/"
+python3 "$ROOT/scripts/write_capabilities.py" "$APP/Contents/Info.plist" \
+    "$ROOT/scripts/research-capabilities.template.json" "$APP/Contents/Resources/GaoCapabilities.json"
 ditto "$BUILD/Frameworks/Research.framework" "$APP/Contents/Frameworks/Research.framework"
 for helper in "$APP"/Contents/Frameworks/Research.framework/Versions/A/Resources/UsageEngine/tokscale(N); do codesign --force --sign "$SIGNING_IDENTITY" --options runtime "$helper"; done
 codesign --force --sign "$SIGNING_IDENTITY" "$APP/Contents/Frameworks/Research.framework"

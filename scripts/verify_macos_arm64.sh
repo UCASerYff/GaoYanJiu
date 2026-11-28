@@ -50,13 +50,17 @@ WIDGET="$GAO_BUILD_DIR/PlugIns/ResearchWidgets.appex/Contents"
 for binary in "$WORK/host/AcademicAchievementManager" "$FRAMEWORK/Research" "$WIDGET/MacOS/ResearchWidgets"; do
     [[ $(xcrun lipo -archs "$binary") == arm64 ]] || { echo "Unexpected architecture: $binary" >&2; exit 1; }
 done
-python3 - "$ROOT/Info.plist" "$ROOT/Widgets/Info.plist" "$FRAMEWORK/Resources/Info.plist" "$WIDGET/Info.plist" <<'PY'
+[[ ! -e "$FRAMEWORK/Resources/GaoCapabilities.json" ]]
+python3 "$ROOT/scripts/write_capabilities.py" "$ROOT/Info.plist" \
+    "$ROOT/scripts/research-capabilities.template.json" "$WORK/host/GaoCapabilities.json"
+python3 - "$ROOT/Info.plist" "$ROOT/Widgets/Info.plist" "$FRAMEWORK/Resources/Info.plist" "$WIDGET/Info.plist" "$WORK/host/GaoCapabilities.json" <<'PY'
+import json
 import pathlib
 import plistlib
 import sys
 
 host, widget_source, framework, widget = [
-    plistlib.loads(pathlib.Path(path).read_bytes()) for path in sys.argv[1:]
+    plistlib.loads(pathlib.Path(path).read_bytes()) for path in sys.argv[1:5]
 ]
 keys = ("CFBundleShortVersionString", "CFBundleVersion")
 expected = tuple(host[key] for key in keys)
@@ -64,13 +68,24 @@ for name, metadata in (("Widget source", widget_source), ("Research framework", 
     if tuple(metadata[key] for key in keys) != expected:
         raise SystemExit(f"{name} version differs from the host metadata")
 assert widget["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.widgetkit-extension"
+capabilities = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
+assert capabilities["appVersion"] == expected[0]
+assert capabilities["bundleID"] == host["CFBundleIdentifier"]
+assert "research.importDocuments" in capabilities["actions"]
+assert {identifier for entry in host["CFBundleDocumentTypes"] for identifier in entry["LSItemContentTypes"]} == {
+    "com.gaoseries.action-package"
+}
+assert all(entry["UTTypeIdentifier"] != "com.academic-achievement.manager.backup" for entry in host["UTExportedTypeDeclarations"])
 print(f"arm64 host, framework and WidgetKit extension use macOS {expected[0]} (build {expected[1]})")
 PY
 
+python3 -B "$ROOT/Tests/test_upgrade_data_inspection.py"
 /bin/zsh "$ROOT/scripts/test_exchange_clients.sh"
 /bin/zsh "$ROOT/scripts/test_exchange_clients.sh" --case ocr-result-repack
 /bin/zsh "$ROOT/scripts/test_startup_diagnostics.sh"
-/bin/zsh "$ROOT/scripts/test_product.sh" submission-actions new-version ocr-managed-result ocr-json-managed-result
+/bin/zsh "$ROOT/scripts/test_product.sh" existing-work-analytics submission-actions portal-presentation new-version ocr-managed-result ocr-json-managed-result
+/bin/zsh "$ROOT/scripts/test_trash_persistence.sh" legacy.readonly
+/bin/zsh "$ROOT/scripts/test_widgets.sh"
 /bin/zsh "$ROOT/scripts/test_library_load.sh" --case ocr-auto-return
 /bin/zsh "$ROOT/scripts/test_library_load.sh" --case ocr-result-repack
 if [[ -n ${GAO_CAOZUO_SOURCE:-} ]]; then

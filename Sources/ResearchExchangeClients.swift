@@ -68,6 +68,8 @@ struct ResearchExchangeSession: Codable {
     var resultIntents: [String: ResearchResultIntentBinding]? = nil
     var ocrAutoReturn: ResearchOCRReturnTicket? = nil
     var ocrReturn: ResearchOCRReturnReceipt? = nil
+    // Optional for sessions created before incoming OCR had a durable stage map.
+    var ocrStages: [String: ResearchOCRReturnReceipt]? = nil
 }
 
 struct ResearchResultIntentBinding: Codable, Equatable {
@@ -84,6 +86,12 @@ struct ResearchResultApplicationReceipt: Codable, Equatable {
     var importedDocumentIDs: [String]
     var receiptID: String
     var appliedAt: Date
+    var ocrArchive: ResearchOCRArchiveEvidence? = nil
+}
+
+struct ResearchOCRArchiveEvidence: Codable, Equatable {
+    let targetScope: String
+    let relativePathsByItemID: [String: String]
 }
 
 struct ResearchPreparedExchange {
@@ -190,6 +198,7 @@ final class ResearchExchangeClient {
     private let providerLookup: (String) -> URL?
     private let clock: () -> Date
     private let ocrReturns: ResearchOCRReturns
+    private let ocrArchiveRoot: URL?
     private let fileManager = FileManager.default
     private let maximumBytes: Int64 = 2 * 1024 * 1024 * 1024
     // PaperStore may create multiple lightweight client instances. Serialize
@@ -198,12 +207,14 @@ final class ResearchExchangeClient {
 
     init(exchangeRoot: URL, researchBundleID: String,
          providerLookup: @escaping (String) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) },
-         clock: @escaping () -> Date = Date.init, ocrReturns: ResearchOCRReturns = .init()) {
+         clock: @escaping () -> Date = Date.init, ocrReturns: ResearchOCRReturns = .init(),
+         ocrArchiveRoot: URL? = nil) {
         self.exchangeRoot = exchangeRoot.standardizedFileURL
         self.researchBundleID = researchBundleID
         self.providerLookup = providerLookup
         self.clock = clock
         self.ocrReturns = ocrReturns
+        self.ocrArchiveRoot = ocrArchiveRoot
     }
 
     func availability(for action: ResearchExternalAction,
@@ -323,9 +334,22 @@ final class ResearchExchangeClient {
         Self.sessionMutationLock.lock()
         defer { Self.sessionMutationLock.unlock() }
         try ensureExchange()
+        var reused = false
         let package = try GaoActionPackageValidator(expectedTargetBundleID: researchBundleID, now: clock())
-            .stagePackage(at: packageURL, stagingRoot: exchangeRoot.appendingPathComponent("Incoming", isDirectory: true))
-        return try registerResult(package)
+            .stagePackage(at: packageURL, stagingRoot: incomingRoot, reuse: { manifest, digest in
+                let package = try self.reuseOCRStage(for: manifest, digest: digest)
+                reused = package != nil
+                return package
+            })
+        guard package.manifest.action == ResearchExternalAction.ocrFiles.rawValue else { return try registerResult(package) }
+        var retained = reused
+        defer { if !retained { discardUnregisteredOCRStage(package) } }
+        let stage = try recordOCRStage(package, receivedAt: clock())
+        let result = try registerResult(package, ocrStage: stage)
+        retained = true
+        retireExpiredOCRRequest(result.session, now: clock())
+        if result.businessApplied { retireOCRStages(result.session) }
+        return result
     }
 
     /// Called for a locally opted-in request only. A verified reply never applies business changes.
@@ -337,23 +361,21 @@ final class ResearchExchangeClient {
         guard let ticket = session.ocrAutoReturn,
               let expires = GaoActionISO8601.date(ticket.expiresAt), expires > clock() else { return nil }
         let request = try originalOCRRequest(session, ticket: ticket, now: clock())
-        let stagingRoot = exchangeRoot.appendingPathComponent("Incoming", isDirectory: true)
-        guard let package = try ocrReturns.stageResult(for: ticket, now: clock(), stagingRoot: stagingRoot, checkManifest: {
+        var reused = false
+        guard let package = try ocrReturns.stageResult(for: ticket, now: clock(), stagingRoot: incomingRoot, checkManifest: {
             try ResearchOCRReturns.bind($0, to: request, ticket: ticket)
+        }, reuse: { manifest, digest in
+            let package = try self.reuseOCRStage(for: manifest, digest: digest)
+            reused = package != nil
+            return package
         }) else { return nil }
-        var retained = false
-        defer { if !retained { try? fileManager.removeItem(at: package.stagingDirectory) } }
+        var retained = reused
+        defer { if !retained { discardUnregisteredOCRStage(package) } }
         let acceptedAt = clock()
         try GaoActionPackageValidator(expectedTargetBundleID: ticket.targetBundleID, now: acceptedAt).validateManifest(request)
         try GaoActionPackageValidator(expectedTargetBundleID: researchBundleID, now: acceptedAt).validateManifest(package.manifest)
-        guard let raw = package.rawManifest else { throw GaoActionError.invalidManifest }
-        let receipt = ResearchOCRReturnReceipt(resultID: package.manifest.requestID, manifestSHA256: package.manifestSHA256,
-                                               receivedAt: acceptedAt, stagingID: package.stagingDirectory.lastPathComponent,
-                                               stagedNames: Dictionary(uniqueKeysWithValues: package.stagedItems.map {
-            ($0.item.id, $0.url.lastPathComponent)
-        }))
-        try GaoActionFileAccess.writePrivateData(raw, to: package.stagingDirectory.appendingPathComponent("manifest.json"))
-        let result = try registerResult(package, autoReturn: (request, receipt))
+        let receipt = try recordOCRStage(package, receivedAt: acceptedAt)
+        let result = try registerResult(package, autoReturn: (request, receipt), ocrStage: receipt)
         retained = true
         return result
     }
@@ -364,24 +386,94 @@ final class ResearchExchangeClient {
         Self.sessionMutationLock.lock()
         defer { Self.sessionMutationLock.unlock() }
         let session = try loadSession(requestID)
-        guard let receipt = session.ocrReturn, let ticket = session.ocrAutoReturn else { return nil }
+        guard let receipt = session.ocrReturn else { return nil }
+        return try stagedOCR(session, receipt: receipt)
+    }
+
+    func stagedOCR(requestID: String, resultID: String) throws -> ResearchValidatedExternalResult? {
+        Self.sessionMutationLock.lock()
+        defer { Self.sessionMutationLock.unlock() }
+        let session = try loadSession(requestID)
+        let returned = session.ocrReturn?.resultID == resultID ? session.ocrReturn : nil
+        guard let receipt = returned ?? session.ocrStages?[resultID] else { return nil }
+        return try stagedOCR(session, receipt: receipt)
+    }
+
+    private func stagedOCR(_ session: ResearchExchangeSession, receipt: ResearchOCRReturnReceipt) throws -> ResearchValidatedExternalResult? {
+        guard session.appliedResults?[receipt.resultID] == nil else { return nil }
         guard UUID(uuidString: receipt.stagingID) != nil, receipt.receivedAt <= clock(),
               session.resultIDs.contains(receipt.resultID) else { throw ResearchExchangeClientError.invalidSession }
-        let request = try originalOCRRequest(session, ticket: ticket, now: receipt.receivedAt)
-        let directory = exchangeRoot.appendingPathComponent("Incoming", isDirectory: true)
-            .appendingPathComponent(receipt.stagingID, isDirectory: true)
-        let raw = try GaoActionFileAccess.readPrivateData(at: directory.appendingPathComponent("manifest.json"))
+        let package = try loadOCRStage(receipt, legacy: session.ocrStages?[receipt.resultID] == nil, session: session)
+        var returned: (GaoActionManifest, ResearchOCRReturnReceipt)?
+        if session.ocrReturn?.resultID == receipt.resultID {
+            guard let ticket = session.ocrAutoReturn else { throw ResearchExchangeClientError.invalidSession }
+            let request = try originalOCRRequest(session, ticket: ticket, now: receipt.receivedAt)
+            try ResearchOCRReturns.bind(package.manifest, to: request, ticket: ticket)
+            returned = (request, receipt)
+        }
+        return try registerResult(package, autoReturn: returned, allowUnavailableOCRSource: true)
+    }
+
+    private var incomingRoot: URL { exchangeRoot.appendingPathComponent("Incoming", isDirectory: true) }
+
+    private func discardUnregisteredOCRStage(_ package: GaoValidatedActionPackage) {
+        let manifest = package.manifest
+        guard let reply = manifest.inReplyTo, let persisted = try? loadSession(reply),
+              persisted.ocrStages?[manifest.requestID]?.stagingID != package.stagingDirectory.lastPathComponent,
+              persisted.ocrReturn?.stagingID != package.stagingDirectory.lastPathComponent else { return }
+        try? fileManager.removeItem(at: package.stagingDirectory)
+    }
+
+    private func ocrStageDirectory(_ receipt: ResearchOCRReturnReceipt) throws -> URL {
+        guard UUID(uuidString: receipt.stagingID) != nil, UUID(uuidString: receipt.resultID) != nil else {
+            throw ResearchExchangeClientError.invalidSession
+        }
+        return incomingRoot.appendingPathComponent(receipt.stagingID, isDirectory: true)
+    }
+
+    private func ocrStageManifestURL(_ receipt: ResearchOCRReturnReceipt, legacy: Bool) throws -> URL {
+        try ocrStageDirectory(receipt).appendingPathComponent(legacy ? "manifest.json" : "result-\(receipt.resultID).json")
+    }
+
+    private func recordOCRStage(_ package: GaoValidatedActionPackage, receivedAt: Date) throws -> ResearchOCRReturnReceipt {
+        guard let raw = package.rawManifest else { throw GaoActionError.invalidManifest }
+        try GaoActionPackageValidator(expectedTargetBundleID: researchBundleID, now: receivedAt).validateManifest(package.manifest)
+        let receipt = ResearchOCRReturnReceipt(resultID: package.manifest.requestID, manifestSHA256: package.manifestSHA256,
+                                               receivedAt: receivedAt, stagingID: package.stagingDirectory.lastPathComponent,
+                                               stagedNames: Dictionary(uniqueKeysWithValues: package.stagedItems.map {
+            ($0.item.id, $0.url.lastPathComponent)
+        }), archivedOCRResultID: package.archivedOCRResultID)
+        guard ResearchOCRReturns.sha256(raw) == receipt.manifestSHA256 else { throw GaoActionError.checksumMismatch }
+        return receipt
+    }
+
+    private func readOCRStagedManifest(_ receipt: ResearchOCRReturnReceipt, legacy: Bool) throws -> (GaoActionManifest, Data) {
+        let raw = try GaoActionFileAccess.readPrivateData(at: ocrStageManifestURL(receipt, legacy: legacy))
         guard ResearchOCRReturns.sha256(raw) == receipt.manifestSHA256 else { throw GaoActionError.checksumMismatch }
         let manifest = try GaoActionPackageValidator(expectedTargetBundleID: researchBundleID, now: receipt.receivedAt)
             .validateManifestData(raw)
-        try ResearchOCRReturns.bind(manifest, to: request, ticket: ticket)
         guard manifest.requestID == receipt.resultID, Set(receipt.stagedNames.keys) == Set(manifest.items.map(\.id)),
-              Set(receipt.stagedNames.values).count == manifest.items.count else { throw ResearchExchangeClientError.resultMismatch }
+              Set(receipt.stagedNames.values).count == manifest.items.count,
+              receipt.stagedNames.values.allSatisfy({ $0.range(of: "^[A-Fa-f0-9-]{36}(\\.[A-Za-z0-9]{1,16})?$", options: .regularExpression) != nil }) else {
+            throw ResearchExchangeClientError.resultMismatch
+        }
+        return (manifest, raw)
+    }
+
+    private func loadOCRStage(_ receipt: ResearchOCRReturnReceipt, legacy: Bool,
+                              session: ResearchExchangeSession) throws -> GaoValidatedActionPackage {
+        let (manifest, raw) = try readOCRStagedManifest(receipt, legacy: legacy)
+        let directory = try ocrStageDirectory(receipt)
+        if let priorID = receipt.archivedOCRResultID {
+            var borrowed = try archiveOCRStage(for: manifest, digest: receipt.manifestSHA256, session: session, priorID: priorID)
+            guard borrowed.stagingDirectory == directory, borrowed.stagedItems.allSatisfy({
+                receipt.stagedNames[$0.item.id] == $0.url.lastPathComponent
+            }) else { throw ResearchExchangeClientError.resultMismatch }
+            borrowed.rawManifest = raw
+            return borrowed
+        }
         let items = try manifest.items.map { item -> GaoStagedActionItem in
-            guard let name = receipt.stagedNames[item.id],
-                  name.range(of: "^[A-Fa-f0-9-]{36}(\\.[A-Za-z0-9]{1,16})?$", options: .regularExpression) != nil else {
-                throw ResearchExchangeClientError.invalidSession
-            }
+            guard let name = receipt.stagedNames[item.id] else { throw ResearchExchangeClientError.invalidSession }
             let url = directory.appendingPathComponent(name)
             let fingerprint = try GaoActionFileAccess.fingerprint(at: url)
             guard fingerprint.sha256 == item.sha256.lowercased(), fingerprint.byteCount == item.byteCount else {
@@ -389,9 +481,157 @@ final class ResearchExchangeClient {
             }
             return .init(item: item, url: url)
         }
-        return try registerResult(.init(manifest: manifest, stagingDirectory: directory, stagedItems: items,
-                                        manifestSHA256: receipt.manifestSHA256, rawManifest: raw),
-                                  autoReturn: (request, receipt), allowUnavailableOCRSource: true)
+        return .init(manifest: manifest, stagingDirectory: directory, stagedItems: items,
+                     manifestSHA256: receipt.manifestSHA256, rawManifest: raw)
+    }
+
+    private func archiveOCRStage(for manifest: GaoActionManifest, digest: String, session: ResearchExchangeSession,
+                                 priorID: String) throws -> GaoValidatedActionPackage {
+        guard let archivedRoot = ocrArchiveRoot,
+              let prior = session.appliedResults?[priorID], prior.resultID == priorID,
+              let evidence = prior.ocrArchive, let intent = session.resultIntents?[priorID],
+              intent.jobID == prior.receiptID, intent.manifestSHA256 == prior.manifestSHA256,
+              session.resultManifestSHA256?[priorID] == prior.manifestSHA256,
+              let fingerprint = intent.semanticFingerprintV2,
+              let priorStage = session.ocrStages?[priorID] ?? (session.ocrReturn?.resultID == priorID ? session.ocrReturn : nil),
+              Set(evidence.relativePathsByItemID.keys) == Set(manifest.items.map(\.id)),
+              Set(evidence.relativePathsByItemID.values).count == manifest.items.count,
+              prior.importedDocumentIDs.count == manifest.items.count else { throw ResearchExchangeClientError.resultIntentConflict }
+        let directory = try ocrStageDirectory(priorStage)
+        let stub = ResearchValidatedExternalResult(
+            package: .init(manifest: manifest, stagingDirectory: directory, stagedItems: []),
+            session: session, ocrOutputs: [], selectedReferences: [], workflowState: "", duplicate: false)
+        let current = try semanticResultFingerprintV2(stub, targetScope: evidence.targetScope)
+        guard try compatibleOCRFingerprintsV2(stub, targetScope: evidence.targetScope, current: current).contains(fingerprint) else {
+            throw ResearchExchangeClientError.resultIntentConflict
+        }
+        let items = try manifest.items.map { item -> GaoStagedActionItem in
+            guard let relative = evidence.relativePathsByItemID[item.id],
+                  let components = try? GaoSecureFD.payloadComponents("payload/" + relative), components.count == 4,
+                  let name = components.last, let documentID = name.split(separator: ".").first.map(String.init),
+                  prior.importedDocumentIDs.contains(documentID),
+                  (name as NSString).pathExtension.lowercased() == (item.relativePath as NSString).pathExtension.lowercased() else {
+                throw ResearchExchangeClientError.resultIntentConflict
+            }
+            let url = components.dropFirst().reduce(archivedRoot) { $0.appendingPathComponent($1) }
+            let bytes = try GaoActionFileAccess.fingerprint(at: url)
+            guard bytes.sha256 == item.sha256.lowercased(), bytes.byteCount == item.byteCount else {
+                throw GaoActionError.checksumMismatch
+            }
+            return .init(item: item, url: url)
+        }
+        return .init(manifest: manifest, stagingDirectory: directory, stagedItems: items,
+                     manifestSHA256: digest, archivedOCRResultID: priorID)
+    }
+
+    private func reuseOCRStage(for manifest: GaoActionManifest, digest: String) throws -> GaoValidatedActionPackage? {
+        guard manifest.kind == "result", manifest.action == ResearchExternalAction.ocrFiles.rawValue,
+              let requestID = manifest.inReplyTo else { return nil }
+        let session = try loadSession(requestID)
+        guard manifest.sourceBundleID == session.providerBundleID, manifest.action == session.action.rawValue else {
+            throw ResearchExchangeClientError.resultMismatch
+        }
+        var stages = session.ocrStages ?? [:]
+        if let returned = session.ocrReturn, stages[returned.resultID] == nil { stages[returned.resultID] = returned }
+        if let exact = stages[manifest.requestID], exact.manifestSHA256 != digest {
+            throw ResearchExchangeClientError.resultMismatch
+        }
+        if !manifest.items.isEmpty, ["completed", "partial"].contains(manifest.status ?? "") {
+            let key = try semanticFingerprint(manifest: manifest, session: session, references: [], targetScope: "",
+                                              verifiedSelections: [], normalizeOCRTransportPaths: true)
+            for prior in stages.values where session.appliedResults?[prior.resultID] != nil || session.resultIntents?[prior.resultID] != nil {
+                // The original validated envelope can repair its exact
+                // interrupted/legacy receipt, even after its old copy is gone.
+                if prior.resultID == manifest.requestID, session.appliedResults?[prior.resultID] == nil { continue }
+                if let evidence = session.appliedResults?[prior.resultID]?.ocrArchive,
+                   let expected = session.resultIntents?[prior.resultID]?.semanticFingerprintV2 {
+                    let candidate = ResearchValidatedExternalResult(
+                        package: .init(manifest: manifest, stagingDirectory: incomingRoot, stagedItems: []),
+                        session: session, ocrOutputs: [], selectedReferences: [], workflowState: "", duplicate: false)
+                    let fingerprint = try semanticResultFingerprintV2(candidate, targetScope: evidence.targetScope)
+                    if try compatibleOCRFingerprintsV2(candidate, targetScope: evidence.targetScope, current: fingerprint).contains(expected) {
+                        return try archiveOCRStage(for: manifest, digest: digest, session: session, priorID: prior.resultID)
+                    }
+                }
+                guard let (historical, _) = try? readOCRStagedManifest(prior, legacy: session.ocrStages?[prior.resultID] == nil),
+                      try semanticFingerprint(manifest: historical, session: session, references: [], targetScope: "",
+                                              verifiedSelections: [], normalizeOCRTransportPaths: true) == key else { continue }
+                if session.appliedResults?[prior.resultID]?.ocrArchive != nil {
+                    return try archiveOCRStage(for: manifest, digest: digest, session: session, priorID: prior.resultID)
+                }
+                if (try? loadOCRStage(prior, legacy: session.ocrStages?[prior.resultID] == nil, session: session)) == nil {
+                    throw ResearchExchangeClientError.resultIntentConflict
+                }
+            }
+        }
+        if let exact = stages.removeValue(forKey: manifest.requestID) {
+            if let old = try? loadOCRStage(exact, legacy: session.ocrStages?[exact.resultID] == nil, session: session) { return old }
+        }
+        for prior in stages.values where !manifest.items.isEmpty && prior.archivedOCRResultID == nil {
+            let legacy = session.ocrStages?[prior.resultID] == nil
+            guard let (oldManifest, _) = try? readOCRStagedManifest(prior, legacy: legacy),
+                  oldManifest.items.count == manifest.items.count else { continue }
+            let oldByID = Dictionary(uniqueKeysWithValues: oldManifest.items.map { ($0.id, $0) })
+            guard manifest.items.allSatisfy({ item in
+                guard let old = oldByID[item.id] else { return false }
+                return item.sha256.lowercased() == old.sha256.lowercased() && item.byteCount == old.byteCount &&
+                    item.uti == old.uti && (item.relativePath as NSString).pathExtension.lowercased() ==
+                    (old.relativePath as NSString).pathExtension.lowercased()
+            }), let old = try? loadOCRStage(prior, legacy: legacy, session: session) else { continue }
+            let urls = Dictionary(uniqueKeysWithValues: old.stagedItems.map { ($0.item.id, $0.url) })
+            let items = manifest.items.compactMap { item in urls[item.id].map { GaoStagedActionItem(item: item, url: $0) } }
+            return .init(manifest: manifest, stagingDirectory: old.stagingDirectory, stagedItems: items,
+                         manifestSHA256: digest)
+        }
+        return nil
+    }
+
+    private func retireOCRStages(_ session: ResearchExchangeSession) {
+        guard session.action == .ocrFiles else { return }
+        let now = clock()
+        var stages = session.ocrStages ?? [:]
+        if let returned = session.ocrReturn, stages[returned.resultID] == nil { stages[returned.resultID] = returned }
+        for group in Dictionary(grouping: stages.values.filter { $0.archivedOCRResultID == nil }, by: \.stagingID).values {
+            // A shared copy is needed until every referencing result is applied
+            // or no longer presents an applicable result.
+            guard !group.contains(where: { receipt in
+                if let applied = session.appliedResults?[receipt.resultID] { return applied.ocrArchive == nil }
+                if session.resultIntents?[receipt.resultID] != nil { return true }
+                if ["completed", "partial"].contains(session.resultStatuses?[receipt.resultID] ?? "") { return true }
+                guard let (manifest, _) = try? readOCRStagedManifest(receipt, legacy: session.ocrStages?[receipt.resultID] == nil),
+                      let expiry = GaoActionISO8601.date(manifest.expiresAt) else { return true }
+                return now < expiry
+            }), let first = group.first,
+                let (manifest, _) = try? readOCRStagedManifest(first, legacy: session.ocrStages?[first.resultID] == nil),
+                let directory = try? ocrStageDirectory(first) else { continue }
+            for item in manifest.items {
+                guard let name = first.stagedNames[item.id] else { continue }
+                try? GaoActionFileAccess.retireOwnedPayload(at: directory.appendingPathComponent(name),
+                                                           byteCount: item.byteCount, sha256: item.sha256)
+            }
+        }
+    }
+
+    private func retireExpiredOCRRequest(_ session: ResearchExchangeSession, now: Date) {
+        guard session.action == .ocrFiles, UUID(uuidString: session.requestID) != nil else { return }
+        let directory = exchangeRoot.appendingPathComponent("Outgoing", isDirectory: true)
+            .appendingPathComponent(session.requestID + ".gaoaction", isDirectory: true)
+        guard session.packageURL == directory.absoluteString,
+              let request = try? loadManifest(directory), request.kind == "request", request.requestID == session.requestID,
+              request.action == session.action.rawValue, request.targetBundleID == session.providerBundleID,
+              request.sourceBundleID == researchBundleID, request.nonce == session.requestNonce,
+              let expiry = GaoActionISO8601.date(request.expiresAt), expiry <= now else { return }
+        for item in request.items {
+            guard let binding = session.sources.first(where: { $0.itemID == item.id }), binding.sha256 == item.sha256,
+                  binding.byteCount == item.byteCount, let components = try? GaoSecureFD.payloadComponents(item.relativePath) else { continue }
+            let url = components.reduce(directory) { $0.appendingPathComponent($1) }
+            try? GaoActionFileAccess.retireOwnedPayload(at: url, byteCount: item.byteCount, sha256: item.sha256)
+        }
+        if let ticket = session.ocrAutoReturn, ticket.requestID == session.requestID, ticket.expiresAt == request.expiresAt,
+           let raw = try? GaoActionFileAccess.readPrivateData(at: directory.appendingPathComponent("manifest.json")),
+           ResearchOCRReturns.sha256(raw) == ticket.requestManifestSHA256 {
+            try? ocrReturns.retireExpiredTicket(ticket, now: now)
+        }
     }
 
     private func originalOCRRequest(_ session: ResearchExchangeSession, ticket: ResearchOCRReturnTicket,
@@ -414,6 +654,7 @@ final class ResearchExchangeClient {
 
     private func registerResult(_ package: GaoValidatedActionPackage,
                                 autoReturn: (request: GaoActionManifest, receipt: ResearchOCRReturnReceipt)? = nil,
+                                ocrStage: ResearchOCRReturnReceipt? = nil,
                                 allowUnavailableOCRSource: Bool = false)
         throws -> ResearchValidatedExternalResult {
         let manifest = package.manifest
@@ -435,7 +676,8 @@ final class ResearchExchangeClient {
             do { try validateCurrentSources(session) }
             catch {
                 // The receipt and staged contents were already verified before admission.
-                guard allowUnavailableOCRSource, autoReturn != nil, session.ocrReturn != nil else { throw error }
+                guard allowUnavailableOCRSource, session.ocrStages?[manifest.requestID] != nil ||
+                        session.ocrReturn?.resultID == manifest.requestID else { throw error }
                 ocrSourcesCurrent = false
             }
             ocr = try validateOCR(package, session: session)
@@ -477,8 +719,13 @@ final class ResearchExchangeClient {
             }
             try GaoActionPackageValidator(expectedTargetBundleID: researchBundleID, now: now).validateManifest(manifest)
         }
+        let updateStage = ocrStage.map { stage in
+            let prior = session.ocrStages?[stage.resultID]
+            if prior != nil, session.appliedResults?[stage.resultID] != nil { return false }
+            return prior?.stagingID != stage.stagingID || prior?.archivedOCRResultID != stage.archivedOCRResultID
+        } ?? false
         if !duplicate || session.resultManifestSHA256?[manifest.requestID] == nil
-            || session.resultStatuses?[manifest.requestID] == nil || newOCRReturn {
+            || session.resultStatuses?[manifest.requestID] == nil || newOCRReturn || updateStage {
             if !duplicate { session.resultIDs.append(manifest.requestID) }
             if session.resultManifestSHA256 == nil { session.resultManifestSHA256 = [:] }
             session.resultManifestSHA256?[manifest.requestID] = manifestSHA
@@ -486,7 +733,28 @@ final class ResearchExchangeClient {
             session.resultStatuses?[manifest.requestID] = manifest.status
             if !duplicate || session.appliedResults?[manifest.requestID] == nil { session.state = workflow }
             if newOCRReturn { session.ocrReturn = autoReturn?.receipt }
-            try saveSession(session)
+            var createdStageManifest: (URL, Data)?
+            if let ocrStage, updateStage {
+                guard let raw = package.rawManifest else { throw GaoActionError.invalidManifest }
+                let path = try ocrStageManifestURL(ocrStage, legacy: false)
+                if fileManager.fileExists(atPath: path.path) {
+                    guard try GaoActionFileAccess.readPrivateData(at: path) == raw else { throw GaoActionError.checksumMismatch }
+                } else {
+                    try GaoActionFileAccess.writePrivateData(raw, to: path)
+                    createdStageManifest = (path, raw)
+                }
+                if session.ocrStages == nil { session.ocrStages = [:] }
+                session.ocrStages?[ocrStage.resultID] = ocrStage
+            }
+            do { try saveSession(session) }
+            catch {
+                if let (path, raw) = createdStageManifest, let persisted = try? loadSession(session.requestID),
+                   persisted.ocrStages?[manifest.requestID]?.stagingID != ocrStage?.stagingID {
+                    try? GaoActionFileAccess.retireOwnedPayload(at: path, byteCount: Int64(raw.count),
+                                                               sha256: ResearchOCRReturns.sha256(raw))
+                }
+                throw error
+            }
         }
         let applied = session.appliedResults?[manifest.requestID]
         if let applied, applied.manifestSHA256 != manifestSHA { throw ResearchExchangeClientError.resultMismatch }
@@ -674,7 +942,7 @@ final class ResearchExchangeClient {
     /// import journal has durably committed all IDs covered by this receipt.
     @discardableResult
     func markResultApplied(requestID: String, resultID: String, importedDocumentIDs: [String],
-                           receiptID: String) throws -> ResearchResultApplicationReceipt {
+                           receiptID: String, ocrArchive: ResearchOCRArchiveEvidence? = nil) throws -> ResearchResultApplicationReceipt {
         Self.sessionMutationLock.lock()
         defer { Self.sessionMutationLock.unlock() }
         var session = try loadSession(requestID)
@@ -687,18 +955,28 @@ final class ResearchExchangeClient {
         if let intent = session.resultIntents?[resultID] {
             guard intent.manifestSHA256 == digest, intent.jobID == receiptID else { throw ResearchExchangeClientError.resultMismatch }
         }
-        if let existing = session.appliedResults?[resultID] {
+        if var existing = session.appliedResults?[resultID] {
             guard existing.manifestSHA256 == digest, existing.receiptID == receiptID,
                   existing.importedDocumentIDs == importedDocumentIDs else { throw ResearchExchangeClientError.resultMismatch }
+            if existing.ocrArchive == nil, ocrArchiveRoot != nil, let ocrArchive {
+                existing.ocrArchive = ocrArchive
+                session.appliedResults?[resultID] = existing
+                try saveSession(session)
+            }
+            retireOCRStages(session)
+            retireExpiredOCRRequest(session, now: clock())
             return existing
         }
         let receipt = ResearchResultApplicationReceipt(resultID: resultID, manifestSHA256: digest,
-                                                       importedDocumentIDs: importedDocumentIDs, receiptID: receiptID, appliedAt: clock())
+                                                       importedDocumentIDs: importedDocumentIDs, receiptID: receiptID,
+                                                       appliedAt: clock(), ocrArchive: ocrArchiveRoot == nil ? nil : ocrArchive)
         if session.appliedResults == nil { session.appliedResults = [:] }
         session.appliedResults?[resultID] = receipt
         // A later partial/failed result remains resumable; per-result receipts
         // decide idempotency rather than a global "completed" session state.
         try saveSession(session)
+        retireOCRStages(session)
+        retireExpiredOCRRequest(session, now: clock())
         return receipt
     }
 
@@ -848,11 +1126,22 @@ final class ResearchExchangeClient {
             .sorted { $0.createdAt > $1.createdAt }.prefix(min(limit, 100)).map { $0 }
     }
 
-    func ocrReturnSessions() throws -> [ResearchExchangeSession] {
+    func ocrReturnSessions(allowCleanup: Bool = true) throws -> [ResearchExchangeSession] {
+        Self.sessionMutationLock.lock()
+        defer { Self.sessionMutationLock.unlock() }
         let now = clock()
         return try sessionFiles().compactMap { try? loadSession($0.deletingPathExtension().lastPathComponent) }
             .filter { session in
-                guard session.action == .ocrFiles, session.providerBundleID == ResearchOCRReturns.targetBundleID else { return false }
+                guard session.action == .ocrFiles else { return false }
+                if allowCleanup {
+                    retireExpiredOCRRequest(session, now: now)
+                    retireOCRStages(session)
+                }
+                if session.ocrStages?.values.contains(where: {
+                    session.appliedResults?[$0.resultID] == nil &&
+                    ["completed", "partial"].contains(session.resultStatuses?[$0.resultID] ?? "")
+                }) == true { return true }
+                guard session.providerBundleID == ResearchOCRReturns.targetBundleID else { return false }
                 if let returned = session.ocrReturn { return session.appliedResults?[returned.resultID] == nil }
                 return session.ocrAutoReturn.flatMap { GaoActionISO8601.date($0.expiresAt) }.map { $0 > now } ?? false
             }.sorted { $0.createdAt > $1.createdAt }

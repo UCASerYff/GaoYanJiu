@@ -14,6 +14,7 @@ private enum TrashError: LocalizedError {
     case missingPayload
     case unsafePayload
     case changedPayload
+    case legacyReadOnly
 
     var errorDescription: String? {
         switch self {
@@ -22,6 +23,7 @@ private enum TrashError: LocalizedError {
         case .missingPayload: AppLocalization.text("记录声明的附件缺失或无法读取，已停止操作并保留原资料。")
         case .unsafePayload: AppLocalization.text("附件目录含无法安全核验的项目，已停止操作并保留原资料。")
         case .changedPayload: AppLocalization.text("附件在核验或复制后发生变化；已停止清理并保留资料和可恢复副本。")
+        case .legacyReadOnly: AppLocalization.text("历史项目和资金记录只读保留。")
         }
     }
 }
@@ -212,10 +214,15 @@ final class TrashStore: ObservableObject {
         try FileManager.default.removeItem(at: directory)
     }
 
+    var protectedLegacyIDs: Set<String> {
+        // Duplicate IDs cannot make an archived row mutable through another wrapper.
+        Set(items.lazy.filter(\.isLegacyReadOnly).map(\.id))
+    }
+
     func permanentlyDeleteTrashItem(id: String) {
         guard items.contains(where: { $0.id == id }) else { return }
-        guard !items.contains(where: { $0.id == id && ResearchFundingHandoff.protectsTrash(kind: $0.kind.rawValue, containsFunding: $0.funding != nil) }) else {
-            errorHandler(AppLocalization.text(ResearchFundingHandoff.readOnlyMessage))
+        guard !protectedLegacyIDs.contains(id) else {
+            errorHandler(TrashError.legacyReadOnly.localizedDescription)
             return
         }
         var committed = false
@@ -235,12 +242,10 @@ final class TrashStore: ObservableObject {
     func emptyTrash() {
         var committed = false
         do {
-            // Ambiguous duplicate IDs cannot grant permission to remove a
-            // protected funding item through a different wrapper.
-            let protectedIDs = Set(items.filter { ResearchFundingHandoff.protectsTrash(kind: $0.kind.rawValue, containsFunding: $0.funding != nil) }.map(\.id))
+            let protectedIDs = protectedLegacyIDs
             let selected = items.filter { !protectedIDs.contains($0.id) }
             guard !selected.isEmpty else {
-                if !items.isEmpty { errorHandler(AppLocalization.text(ResearchFundingHandoff.readOnlyMessage)) }
+                if !items.isEmpty { errorHandler(TrashError.legacyReadOnly.localizedDescription) }
                 return
             }
             let ids = Set(selected.map(\.id))
@@ -259,7 +264,8 @@ final class TrashStore: ObservableObject {
 
     func purgeExpiredTrash(retentionDays: Int = 30) {
         let cutoff = Calendar.current.date(byAdding: .day, value: -retentionDays, to: Date()) ?? .distantPast
-        for item in items where item.deletedAt < cutoff && !ResearchFundingHandoff.protectsTrash(kind: item.kind.rawValue, containsFunding: item.funding != nil) {
+        let protectedIDs = protectedLegacyIDs
+        for item in items where item.deletedAt < cutoff && !protectedIDs.contains(item.id) {
             permanentlyDeleteTrashItem(id: item.id)
         }
     }
@@ -329,12 +335,6 @@ extension PaperStore {
         }
     }
 
-    func moveProjectToTrash(_ project: ResearchProject) {
-        guard let project = projects.first(where: { $0.id == project.id }) else { return }
-        let item = TrashItem(id: UUID().uuidString, kind: .project, title: project.title, deletedAt: Date(), project: project)
-        commitDeletion(item) { projects.removeAll { $0.id == project.id } }
-    }
-
     func moveCertificateToTrash(_ record: CertificateRecord) {
         guard let record = certificates.first(where: { $0.id == record.id }) else { return }
         let item = TrashItem(id: UUID().uuidString, kind: .certificate, title: record.name, deletedAt: Date(), certificate: record)
@@ -342,10 +342,6 @@ extension PaperStore {
                        requiredChildren: record.attachments.map(\.storedName)) {
             certificates.removeAll { $0.id == record.id }
         }
-    }
-
-    func moveFundingToTrash(_ record: FundingRecord) {
-        lastError = AppLocalization.text(ResearchFundingHandoff.readOnlyMessage)
     }
 
     func moveDocumentFolderToTrash(id: String) {
@@ -402,8 +398,8 @@ extension PaperStore {
 
     func restoreTrashItem(id: String) {
         guard let item = trashItems.first(where: { $0.id == id }) else { return }
-        guard !trashItems.contains(where: { $0.id == id && ResearchFundingHandoff.protectsTrash(kind: $0.kind.rawValue, containsFunding: $0.funding != nil) }) else {
-            lastError = AppLocalization.text(ResearchFundingHandoff.readOnlyMessage)
+        guard !trashStore.protectedLegacyIDs.contains(id) else {
+            lastError = TrashError.legacyReadOnly.localizedDescription
             return
         }
         var restoredDestination: URL?
@@ -424,11 +420,8 @@ extension PaperStore {
                 restoredDestination = Self.attachmentsURL.appendingPathComponent(work.id, isDirectory: true)
                 try trashStore.restorePayload(item.id, to: restoredDestination!, requiredChildren: work.attachments.map(\.storedName))
                 existingWorks.append(work)
-            case .project:
-                guard let project = item.project, !projects.contains(where: { $0.id == project.id }) else {
-                    throw TrashError.conflict
-                }
-                projects.append(project)
+            case .project, .funding:
+                throw TrashError.legacyReadOnly
             case .documentFolder:
                 guard let folder = item.documentFolder,
                       !documentFolders.contains(where: { $0.id == folder.id }),
@@ -451,11 +444,6 @@ extension PaperStore {
                 restoredDestination = Self.certificateAttachmentsURL.appendingPathComponent(record.id, isDirectory: true)
                 try trashStore.restorePayload(item.id, to: restoredDestination!, requiredChildren: record.attachments.map(\.storedName))
                 certificates.append(record)
-            case .funding:
-                guard let record = item.funding, !fundingRecords.contains(where: { $0.id == record.id }) else {
-                    throw TrashError.conflict
-                }
-                fundingRecords.append(record)
             case .workAttachment:
                 guard let attachment = item.attachment, let parentID = item.parentID,
                       let index = existingWorks.firstIndex(where: { $0.id == parentID }) else { throw TrashError.missingParent }

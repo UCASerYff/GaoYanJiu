@@ -10,16 +10,6 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>搞研究完整备份</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>LSItemContentTypes</key>
-			<array>
-				<string>com.academic-achievement.manager.backup</string>
-			</array>
-		</dict>
-		<dict>
-			<key>CFBundleTypeName</key>
 			<string>搞系列动作交接包</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
@@ -49,7 +39,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>4.15</string>
+	<string>4.16</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -62,7 +52,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>17</string>
+	<string>18</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
@@ -82,25 +72,6 @@
 	<true/>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
-		<dict>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>public.archive</string>
-			</array>
-			<key>UTTypeDescription</key>
-			<string>搞研究完整备份</string>
-			<key>UTTypeIdentifier</key>
-			<string>com.academic-achievement.manager.backup</string>
-			<key>UTTypeTagSpecification</key>
-			<dict>
-				<key>public.filename-extension</key>
-				<array>
-					<string>gaoyanjiu</string>
-				</array>
-				<key>public.mime-type</key>
-				<string>application/x-gaoyanjiu-backup</string>
-			</dict>
-		</dict>
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>

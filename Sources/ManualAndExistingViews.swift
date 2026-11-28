@@ -228,22 +228,12 @@ private struct AnalyticsDatum: Identifiable {
 private struct ExistingWorksAnalytics: View {
     let works: [ExistingWork]
 
-    private var typeData: [ExistingWorkCategoryDatum] {
+    private var typeData: [ExistingWorkDistributionDatum] {
         ExistingWorkAnalytics.categories(for: works)
     }
 
-    private var authorData: [AnalyticsDatum] {
-        AuthorPosition.allCases.map { position in
-            AnalyticsDatum(
-                id: position.rawValue,
-                label: position.title,
-                count: works.filter { $0.authorPosition == position }.count
-            )
-        }
-    }
-
-    private var unassignedCount: Int {
-        works.filter { $0.authorPosition == nil }.count
+    private var authorData: [ExistingWorkDistributionDatum] {
+        ExistingWorkAnalytics.authorship(for: works)
     }
 
     private var yearData: [AnalyticsDatum] {
@@ -276,48 +266,38 @@ private struct ExistingWorksAnalytics: View {
                 }
 
                 AnalyticsCard(title: "我的署名分布", subtitle: "一作、通讯作者及其他署名顺序") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Chart(authorData) { item in
-                            BarMark(
-                                x: .value(AppLocalization.text("署名顺序"), item.label),
-                                y: .value(AppLocalization.text("数量"), item.count)
-                            )
-                            .foregroundStyle(AppTheme.teal.gradient)
-                            .cornerRadius(3)
-                            .annotation(position: .top) {
-                                if item.count > 0 {
-                                    Text("\(item.count)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                    Chart(authorData) { item in
+                        BarMark(
+                            x: .value(AppLocalization.text("署名顺序"), item.label),
+                            y: .value(AppLocalization.text("数量"), item.count)
+                        )
+                        .foregroundStyle(AppTheme.teal.gradient)
+                        .cornerRadius(3)
+                        .annotation(position: .top) {
+                            Text("\(item.count)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
-                        .chartYAxis {
-                            AxisMarks(position: .leading) {
-                                AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
-                                AxisValueLabel()
-                            }
-                        }
-                        .frame(height: 185)
-                        .accessibilityChartDescriptor(ChartAccessibility.descriptor(
-                            title: AppLocalization.text("我的署名分布"),
-                            summary: AppLocalization.format(
-                                "共 %d 种署名顺序，合计 %d 项成果",
-                                authorData.count,
-                                authorData.reduce(0) { $0 + $1.count }
-                            ),
-                            categoryAxisTitle: AppLocalization.text("署名顺序"),
-                            valueAxisTitle: AppLocalization.text("数量"),
-                            points: authorData.map { (category: $0.label, value: Double($0.count)) },
-                            valueDescription: { AppLocalization.format("%d 项", Int($0)) }
-                        ))
-
-                        Text(unassignedCount == 0
-                             ? AppLocalization.text("所有成果均已设置署名顺序")
-                             : AppLocalization.format("另有 %d 项成果尚未设置署名顺序", unassignedCount))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
+                    .chartYAxis {
+                        AxisMarks(position: .leading) {
+                            AxisGridLine().foregroundStyle(Color.primary.opacity(0.08))
+                            AxisValueLabel()
+                        }
+                    }
+                    .frame(height: 185)
+                    .accessibilityChartDescriptor(ChartAccessibility.descriptor(
+                        title: AppLocalization.text("我的署名分布"),
+                        summary: AppLocalization.format(
+                            "共 %d 种署名顺序，合计 %d 项成果",
+                            authorData.count,
+                            authorData.reduce(0) { $0 + $1.count }
+                        ),
+                        categoryAxisTitle: AppLocalization.text("署名顺序"),
+                        valueAxisTitle: AppLocalization.text("数量"),
+                        points: authorData.map { (category: $0.label, value: Double($0.count)) },
+                        valueDescription: { AppLocalization.format("%d 项", Int($0)) }
+                    ))
                 }
             }
 
@@ -373,7 +353,7 @@ private struct ExistingWorksAnalytics: View {
 }
 
 private struct ExistingWorkCategoryBars: View {
-    let categories: [ExistingWorkCategoryDatum]
+    let categories: [ExistingWorkDistributionDatum]
     @ScaledMetric(relativeTo: .caption) private var labelWidth: CGFloat = 144
     @ScaledMetric(relativeTo: .caption) private var minimumPlotWidth: CGFloat = 104
     @ScaledMetric(relativeTo: .caption) private var barHeight: CGFloat = 12
@@ -418,20 +398,20 @@ private struct ExistingWorkCategoryBars: View {
         }
     }
 
-    private func categoryLabel(_ item: ExistingWorkCategoryDatum) -> some View {
+    private func categoryLabel(_ item: ExistingWorkDistributionDatum) -> some View {
         Text(verbatim: item.label)
             .font(.caption)
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func countLabel(_ item: ExistingWorkCategoryDatum) -> some View {
+    private func countLabel(_ item: ExistingWorkDistributionDatum) -> some View {
         Text(item.count, format: .number)
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
             .fixedSize()
     }
 
-    private func bar(_ item: ExistingWorkCategoryDatum) -> some View {
+    private func bar(_ item: ExistingWorkDistributionDatum) -> some View {
         GeometryReader { geometry in
             Capsule().fill(Color.primary.opacity(0.06))
                 .overlay(alignment: .leading) {

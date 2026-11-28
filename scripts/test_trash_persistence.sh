@@ -84,7 +84,7 @@ done
 for fault in before after success; do
     for operation in permanent empty expiry; do CASES+=("purge.$operation.$fault"); done
 done
-CASES+=(noPayload.delete.success noPayload.restore.success edge.unsaved-memory edge.external-cas edge.unreadable-after edge.changed-source-cleanup edge.symlink edge.malformed-id edge.folder-conflict)
+CASES+=(noPayload.delete.success noPayload.restore.success edge.unsaved-memory edge.external-cas edge.unreadable-after edge.changed-source-cleanup edge.symlink edge.malformed-id edge.folder-conflict legacy.readonly)
 if (( $# )); then CASES=("$@"); fi
 for case_name in $CASES; do
     CASE_ROOT="$TEST_WORK/cases/$case_name/fixture.noindex"

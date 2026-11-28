@@ -84,6 +84,13 @@ final class UserDefaults {
         library.existingWorks.append(work("three", type: .book, author: .corresponding))
         snapshot = make(library, source: source, previous: snapshot)
         try require(snapshot.totalWorks == 3 && snapshot.dataChangedAt == later && snapshot.categories.first(where: { $0.id == "book" })?.count == 1, "Addition not projected")
+        let categories = snapshot.categories.map { ExistingWorkDistributionDatum(id: $0.id, label: $0.label, count: $0.count) }
+        let authors = snapshot.authors.filter { $0.count > 0 }.map {
+            ExistingWorkDistributionDatum(id: $0.id, label: $0.label, count: $0.count)
+        }
+        try require(categories == ExistingWorkAnalytics.categories(for: library.existingWorks), "Widget and workbench category rows differ")
+        try require(authors == ExistingWorkAnalytics.authorship(for: library.existingWorks, english: false),
+                    "Widget and workbench authorship rows differ for journals, books, and unset patent authorship")
         library.existingWorks[0].type = .software; library.existingWorks[0].authorPosition = .second
         snapshot = make(library, source: source, previous: snapshot)
         try require(snapshot.categories.first(where: { $0.id == "journalArticle" }) == nil && snapshot.authors.first(where: { $0.id == "second" })?.count == 1, "Edit did not move category/authorship")

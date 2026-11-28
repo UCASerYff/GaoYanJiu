@@ -14,6 +14,32 @@ enum ResearchBundle {
     static let menuState = MenuCommandState()
 }
 
+@MainActor
+public struct ResearchMenuCommands: Commands {
+    @ObservedObject private var menuState = ResearchRuntime.menuState
+    @ObservedObject private var settings = ResearchRuntime.settings
+
+    public init() {}
+
+    public var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button(menuState.newRecordTitle) {
+                NotificationCenter.default.post(name: .appCreateRecord, object: nil)
+            }
+            .keyboardShortcut("n")
+            .disabled(!menuState.canCreateRecord)
+            Button(settings.language == .english ? "Search" : "搜索") {
+                NotificationCenter.default.post(name: .appFocusSearch, object: nil)
+            }
+            .keyboardShortcut("f")
+            Button(settings.language == .english ? "Refresh Submissions" : "刷新投稿") {
+                NotificationCenter.default.post(name: .appRefreshSubmissions, object: nil)
+            }
+            .disabled(!menuState.canRefreshSubmissions)
+        }
+    }
+}
+
 public struct ResearchModuleView: View {
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var store = ResearchRuntime.store
@@ -84,11 +110,6 @@ public struct ResearchModuleView: View {
             let target = route.host ?? ""
             if target == "submissions" || target == "works" {
                 NotificationCenter.default.post(name: .appOpenWidgetDeepLink, object: target)
-            } else if target == "funding" {
-                NotificationCenter.default.post(name: .appOpenWidgetDeepLink, object: target)
-                ResearchFundingHandoffClient.open(recordID: ResearchFundingHandoff.legacyRecordID(from: route)) { error in
-                    if let error { store.lastError = error }
-                }
             }
         } else if route.isFileURL && route.pathExtension.lowercased() == "gaoaction" {
             store.handleIncomingPackage(at: route)

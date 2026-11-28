@@ -13,6 +13,8 @@ mkdir -p "$STAGE" "$ROOT/dist"
 trap 'rm -rf "$STAGE"' EXIT
 ditto "$APP" "$RELEASE_APP"
 python3 "$ROOT/scripts/sanitize_bundle.py" "$RELEASE_APP"
+python3 "$ROOT/scripts/write_capabilities.py" "$RELEASE_APP/Contents/Info.plist" \
+    "$ROOT/scripts/research-capabilities.template.json" "$RELEASE_APP/Contents/Resources/GaoCapabilities.json"
 for helper in "$RELEASE_APP"/Contents/Frameworks/Research.framework/Versions/A/Resources/UsageEngine/tokscale(N); do
     codesign --force --sign "$SIGNING_IDENTITY" --options runtime "$helper"
 done

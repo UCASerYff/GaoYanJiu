@@ -20,9 +20,9 @@ final class PaperStore: ObservableObject {
     @Published var papers: [PaperRecord] = []
     @Published var portals: [PortalAccount] = []
     @Published var existingWorks: [ExistingWork] = []
-    @Published var projects: [ResearchProject] = []
+    @Published private(set) var projects: [ResearchProject] = []
     @Published var certificates: [CertificateRecord] = []
-    @Published var fundingRecords: [FundingRecord] = []
+    @Published private(set) var fundingRecords: [FundingRecord] = []
     @Published var isRefreshing = false
     @Published var refreshMessage = ""
     @Published var lastError: String?
@@ -48,6 +48,8 @@ final class PaperStore: ObservableObject {
     let documentLibrary: DocumentLibraryStore
 
     private var refreshCoordinator: PortalRefreshCoordinator?
+    private(set) var portalRemovalGeneration = 0
+    private var removedPortalIdentities: [String: [String: Int]] = [:]
     private var consecutiveSaveFailures = 0
     private var cancellables: Set<AnyCancellable> = []
 
@@ -225,18 +227,6 @@ final class PaperStore: ObservableObject {
         return orderedExistingWorks(base)
     }
 
-    func projects(matching search: String) -> [ResearchProject] {
-        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = needle.isEmpty ? projects : projects.filter { project in
-            let stepText = project.steps
-                .flatMap { [$0.title, $0.details] }
-                .joined(separator: " ")
-            return [project.title, project.content, stepText]
-                .contains { $0.lowercased().contains(needle) }
-        }
-        return orderedProjects(base)
-    }
-
     func certificates(matching search: String) -> [CertificateRecord] {
         let needle = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let base = needle.isEmpty ? certificates : certificates.filter { record in
@@ -245,20 +235,6 @@ final class PaperStore: ObservableObject {
         }
         return base.sorted {
             if $0.eventDate != $1.eventDate { return $0.eventDate > $1.eventDate }
-            return $0.updatedAt > $1.updatedAt
-        }
-    }
-
-    func fundingRecords(matching search: String) -> [FundingRecord] {
-        let needle = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = needle.isEmpty ? fundingRecords : fundingRecords.filter { record in
-            [record.name, record.receivingAccount, String(record.year),
-             record.months.map(String.init).joined(separator: " ")]
-                .contains { $0.lowercased().contains(needle) }
-        }
-        return base.sorted {
-            if $0.year != $1.year { return $0.year > $1.year }
-            if $0.name != $1.name { return $0.name.localizedCompare($1.name) == .orderedAscending }
             return $0.updatedAt > $1.updatedAt
         }
     }
@@ -390,61 +366,6 @@ final class PaperStore: ObservableObject {
     }
 
     @discardableResult
-    func saveProject(
-        existingID: String?,
-        title: String,
-        content: String,
-        steps: [ProjectStep]
-    ) -> String {
-        let now = Date()
-        let normalizedSteps = steps.map { step in
-            ProjectStep(
-                id: step.id,
-                title: clean(step.title),
-                details: step.details.trimmingCharacters(in: .whitespacesAndNewlines),
-                startDate: step.startDate,
-                endDate: max(step.startDate, step.endDate),
-                isCompleted: step.isCompleted
-            )
-        }
-
-        if let existingID, let index = projects.firstIndex(where: { $0.id == existingID }) {
-            projects[index].title = clean(title)
-            projects[index].content = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            projects[index].steps = normalizedSteps
-            projects[index].updatedAt = now
-            save()
-            return existingID
-        }
-
-        let id = UUID().uuidString
-        projects.append(ResearchProject(
-            id: id,
-            title: clean(title),
-            content: content.trimmingCharacters(in: .whitespacesAndNewlines),
-            steps: normalizedSteps,
-            createdAt: now,
-            updatedAt: now,
-            sortOrder: nextProjectSortOrder()
-        ))
-        normalizeProjectOrdering(from: orderedProjects(projects))
-        save()
-        return id
-    }
-
-    func setProjectStepCompleted(projectID: String, stepID: String, isCompleted: Bool) {
-        guard let projectIndex = projects.firstIndex(where: { $0.id == projectID }),
-              let stepIndex = projects[projectIndex].steps.firstIndex(where: { $0.id == stepID }) else { return }
-        projects[projectIndex].steps[stepIndex].isCompleted = isCompleted
-        projects[projectIndex].updatedAt = Date()
-        save()
-    }
-
-    func deleteProject(_ project: ResearchProject) {
-        moveProjectToTrash(project)
-    }
-
-    @discardableResult
     func saveCertificate(
         existingID: String?,
         name: String,
@@ -543,25 +464,6 @@ final class PaperStore: ObservableObject {
             .appendingPathComponent(attachment.storedName)
     }
 
-    @discardableResult
-    func saveFundingRecord(
-        existingID: String?,
-        name: String,
-        amount: Double,
-        year: Int,
-        months: [Int],
-        receivingAccount: String
-    ) -> String {
-        // Keep schema32 funding as a read-only migration source. The old
-        // method remains callable but cannot create a second writable copy.
-        lastError = AppLocalization.text(ResearchFundingHandoff.readOnlyMessage)
-        return existingID ?? ""
-    }
-
-    func deleteFundingRecord(_ record: FundingRecord) {
-        lastError = AppLocalization.text(ResearchFundingHandoff.readOnlyMessage)
-    }
-
     func addAttachments(to workID: String) {
         guard let index = existingWorks.firstIndex(where: { $0.id == workID }) else { return }
         let panel = NSOpenPanel()
@@ -636,6 +538,8 @@ final class PaperStore: ObservableObject {
         } else {
             portalIndex = portals.firstIndex(where: {
                 $0.publisherID == publisher.id && $0.identity == identity
+            }) ?? portals.firstIndex(where: {
+                $0.publisherID == publisher.id && Self.portalIdentity(for: $0.url, kind: $0.kind) == identity
             })
         }
 
@@ -776,21 +680,6 @@ final class PaperStore: ObservableObject {
         if persist { save() }
     }
 
-    func moveProject(sourceID: String, before targetID: String, persist: Bool = true) {
-        guard sourceID != targetID else { return }
-        var ordered = orderedProjects(projects)
-        guard
-            let sourceIndex = ordered.firstIndex(where: { $0.id == sourceID }),
-            let targetIndex = ordered.firstIndex(where: { $0.id == targetID })
-        else { return }
-
-        let moving = ordered.remove(at: sourceIndex)
-        ordered.insert(moving, at: min(targetIndex, ordered.count))
-        normalizeProjectOrdering(from: ordered)
-        // persist=false 时只改内存与排序归一化；拖动结束时由调用方统一 save()。
-        if persist { save() }
-    }
-
     func markRead(_ paper: PaperRecord) {
         updatePaper(paper.id) { $0.changed = false }
     }
@@ -810,10 +699,39 @@ final class PaperStore: ObservableObject {
         removePortal(portal, cleanupWebsiteData: false)
     }
 
+    func allowsPortalImport(publisher: PublisherDefinition, connectedPortalID: String?,
+                            openedAtGeneration: Int, pageURL: String) -> Bool {
+        if let connectedPortalID, !portals.contains(where: { $0.id == connectedPortalID }) { return false }
+        let identity = Self.portalIdentity(for: pageURL, kind: publisher.kind)
+        let removedAt = removedPortalIdentities[publisher.id]?[identity] ?? 0
+        return removedAt <= openedAtGeneration
+    }
+
+    func mergePortalImport(_ result: ExtractionResult, publisher: PublisherDefinition, connectedPortalID: String?,
+                           openedAtGeneration: Int) -> ImportOutcome? {
+        guard allowsPortalImport(publisher: publisher, connectedPortalID: connectedPortalID,
+                                 openedAtGeneration: openedAtGeneration, pageURL: result.url) else { return nil }
+        if let connectedPortalID, let portal = portals.first(where: { $0.id == connectedPortalID }) {
+            let identity = Self.portalIdentity(for: result.url, kind: publisher.kind)
+            let currentIdentity = Self.portalIdentity(for: portal.url, kind: portal.kind)
+            if identity != portal.identity, identity != currentIdentity,
+               portals.contains(where: { other in
+                   other.id != connectedPortalID && other.publisherID == publisher.id &&
+                   (other.identity == identity || Self.portalIdentity(for: other.url, kind: other.kind) == identity)
+               }) { return nil }
+        }
+        return merge(result, publisher: publisher, existingPortalID: connectedPortalID)
+    }
+
     /// 移除门户。cleanupWebsiteData 为 true 时顺带清理：
     /// 1) 该门户域名在 WKWebsiteDataStore 默认存储中的 Cookie/缓存等网站数据（后台异步，不阻塞移除）；
     /// 2) 该门户在钥匙串中保存的登录凭据。
     func removePortal(_ portal: PortalAccount, cleanupWebsiteData: Bool) {
+        guard let portal = portals.first(where: { $0.id == portal.id }) else { return }
+        portalRemovalGeneration += 1
+        let currentIdentity = Self.portalIdentity(for: portal.url, kind: portal.kind)
+        removedPortalIdentities[portal.publisherID, default: [:]][portal.identity] = portalRemovalGeneration
+        removedPortalIdentities[portal.publisherID, default: [:]][currentIdentity] = portalRemovalGeneration
         if cleanupWebsiteData {
             PortalCredentialStore.delete(key: PortalCredentialStore.key(for: portal.url, publisher: portal.publisher))
             let host = URL(string: portal.url)?.host?
@@ -824,6 +742,7 @@ final class PaperStore: ObservableObject {
             }
         }
         portals.removeAll { $0.id == portal.id }
+        refreshCoordinator?.removePortal(withID: portal.id)
         save()
     }
 
@@ -885,11 +804,7 @@ final class PaperStore: ObservableObject {
         let result = repository.loadLibrary(migratingWith: Self.applyLibraryMigration)
         ResearchStartupDiagnostics.mark("repository-read-finished", elapsed: ResearchStartupDiagnostics.monotonicTime() - readStarted)
         switch result {
-        case let .loaded(library, originalVersion, migratedLegacyDirectory, migrationBackupError):
-            if let migrationBackupError {
-                recordLibraryLoadFailure(.migrationBackupFailed, error: migrationBackupError)
-                return
-            }
+        case let .loaded(library, originalVersion, migratedLegacyDirectory):
             papers = legacySortedPapers(library.papers)
             portals = library.portals
             existingWorks = legacySortedExistingWorks(library.existingWorks)
@@ -902,7 +817,6 @@ final class PaperStore: ObservableObject {
             rewardCity = library.rewardCity
             normalizePaperOrdering(from: orderedPapers(papers))
             normalizeExistingWorkOrdering(from: orderedExistingWorks(existingWorks))
-            normalizeProjectOrdering(from: orderedProjects(projects))
             normalizeDocumentFolderOrdering()
             normalizeManagedDocumentOrdering()
 
@@ -922,7 +836,7 @@ final class PaperStore: ObservableObject {
                     ? "已自动迁移旧版资料库及附件"
                     : "\(LibrarySchema.releaseName(forLibraryVersion: originalVersion)) 数据及附件已迁移到 \(Self.marketingVersion)"
             } else {
-                // Retry, backup restoration and initial reads all publish only after
+                // Retries and initial reads publish only after
                 // a complete successful load. Migration save() publishes on success.
                 exportWidgetSnapshot(reason: .libraryReloaded)
             }
@@ -946,7 +860,6 @@ final class PaperStore: ObservableObject {
                 switch failure {
                 case .missing: reason = .missing
                 case .invalidStructure: reason = .corrupted
-                case .backupFailed: reason = .migrationBackupFailed
                 default: break
                 }
             } else if error is DecodingError || (error as NSError).code == 3840 {
@@ -1010,9 +923,7 @@ final class PaperStore: ObservableObject {
         case 29:
             RewardCityStore.migrateToV39(state: &library.rewardCity)
         case 32:
-            // V4.6：项目与资料库文件新增手动排序字段。按旧默认顺序
-            // （项目按 updatedAt 降序、文件按上传时间降序）补连续 sortOrder 初值。
-            library.projects = normalizedProjectOrdering(sortedProjects(library.projects))
+            // V4.6：按旧默认顺序补资料库文件的手动排序字段。
             library.managedDocuments = DocumentLibraryStore.normalizedDocumentOrdering(library.managedDocuments)
         default:
             break
@@ -1075,8 +986,8 @@ final class PaperStore: ObservableObject {
             consecutiveSaveFailures += 1
             if consecutiveSaveFailures >= 2 {
                 persistenceAlert = AppLocalization.language == .english
-                    ? "Saving the library failed repeatedly: \(error.localizedDescription)\n\nRecent changes may not have been written to disk. Check the free disk space and the permissions of ~/Library/Application Support/AcademicAchievementManager, and export a full backup via the “Backup & Restore” menu as soon as possible."
-                    : "本地资料库连续保存失败：\(error.localizedDescription)\n\n最近的修改可能未写入磁盘。请检查磁盘剩余空间以及 ~/Library/Application Support/AcademicAchievementManager 的读写权限，并尽快通过「备份与恢复」菜单导出一份完整备份。"
+                    ? "Saving the library failed repeatedly: \(error.localizedDescription)\n\nRecent changes may not have been written to disk. Check the free disk space and the permissions of the Research data folder, then retry."
+                    : "本地资料库连续保存失败：\(error.localizedDescription)\n\n最近的修改可能未写入磁盘。请检查磁盘剩余空间和搞研究资料目录的读写权限，再重试。"
             }
         }
     }
@@ -1169,8 +1080,8 @@ final class PaperStore: ObservableObject {
                 let observed = try readTrashLibrarySnapshot(), observedData = try trashSnapshotData(observed)
                 // Refresh the repository's compare-and-save baseline without
                 // applying its load to the UI or losing earlier pending edits.
-                guard case let .loaded(reloaded, version, migrated, migrationError) = repository.loadLibrary(migratingWith: { _, _ in }),
-                      version == LibrarySchema.currentVersion, !migrated, migrationError == nil,
+                guard case let .loaded(reloaded, version, migrated) = repository.loadLibrary(migratingWith: { _, _ in }),
+                      version == LibrarySchema.currentVersion, !migrated,
                       try trashSnapshotData(reloaded) == observedData else { throw ResearchDocumentImportError.unavailableLibrary }
                 if observedData == diskBefore {
                     applyTrashLibrarySnapshot(memoryBefore)
@@ -1372,40 +1283,12 @@ final class PaperStore: ObservableObject {
         }
     }
 
-    nonisolated static func sortedProjects(_ records: [ResearchProject]) -> [ResearchProject] {
-        records.sorted { left, right in
-            switch (left.sortOrder, right.sortOrder) {
-            case let (leftOrder?, rightOrder?):
-                if leftOrder != rightOrder { return leftOrder < rightOrder }
-                return left.updatedAt > right.updatedAt
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                return left.updatedAt > right.updatedAt
-            }
-        }
-    }
-
-    nonisolated static func normalizedProjectOrdering(_ ordered: [ResearchProject]) -> [ResearchProject] {
-        ordered.enumerated().map { index, project in
-            var project = project
-            project.sortOrder = index
-            return project
-        }
-    }
-
     private func orderedPapers(_ records: [PaperRecord]) -> [PaperRecord] {
         Self.sortedPapers(records)
     }
 
     private func orderedExistingWorks(_ records: [ExistingWork]) -> [ExistingWork] {
         Self.sortedExistingWorks(records)
-    }
-
-    private func orderedProjects(_ records: [ResearchProject]) -> [ResearchProject] {
-        Self.sortedProjects(records)
     }
 
     private func normalizePaperOrdering(from ordered: [PaperRecord]) {
@@ -1416,20 +1299,12 @@ final class PaperStore: ObservableObject {
         existingWorks = Self.normalizedExistingWorkOrdering(ordered)
     }
 
-    private func normalizeProjectOrdering(from ordered: [ResearchProject]) {
-        projects = Self.normalizedProjectOrdering(ordered)
-    }
-
     private func nextPaperSortOrder() -> Int {
         (papers.compactMap(\.sortOrder).min() ?? 0) - 1
     }
 
     private func nextExistingWorkSortOrder() -> Int {
         (existingWorks.compactMap(\.sortOrder).min() ?? 0) - 1
-    }
-
-    private func nextProjectSortOrder() -> Int {
-        (projects.compactMap(\.sortOrder).min() ?? 0) - 1
     }
 
     private func clean(_ value: String) -> String {

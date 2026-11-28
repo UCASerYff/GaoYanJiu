@@ -190,6 +190,7 @@ struct GaoValidatedActionPackage {
     // An empty value is allowed only for legacy hand-built fixtures.
     var manifestSHA256: String = ""
     var rawManifest: Data? = nil
+    var archivedOCRResultID: String? = nil
 }
 struct GaoActionFileFingerprint {
     let byteCount: Int64
@@ -198,6 +199,22 @@ struct GaoActionFileFingerprint {
 }
 
 enum GaoActionFileAccess {
+    static func retireOwnedPayload(at url: URL, byteCount: Int64, sha256: String) throws {
+        let parent = try GaoSecureFD.openDirectory(url.deletingLastPathComponent(), requireOwnedFinal: true)
+        defer { close(parent) }
+        let name = url.lastPathComponent
+        let file = try GaoSecureFD.openRegularFile(at: parent, name: name)
+        defer { close(file) }
+        let before = try GaoSecureFD.stat(file)
+        guard before.st_size == byteCount else { return }
+        let fingerprint = try GaoSecureFD.stream(file, into: nil, expectedCount: byteCount, maximum: byteCount)
+        var current = Darwin.stat()
+        guard fingerprint.sha256 == sha256.lowercased(),
+              fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
+              GaoSecureFD.unchanged(before, current), GaoSecureFD.unchanged(before, try GaoSecureFD.stat(file)) else { return }
+        guard unlinkat(parent, name, 0) == 0 else { throw GaoActionError.ioFailure }
+    }
+
     /// Lexical file-URL normalization must not use Foundation's private-prefix rewriting
     /// (e.g. /private/tmp → /tmp), which can introduce a symlink into an otherwise safe path.
     static func canonicalFileURL(_ url: URL) -> URL {
@@ -331,16 +348,18 @@ struct GaoActionPackageValidator {
     }
     /// Validates the untrusted package, then copies into a private, bounded receiver staging.
     /// Only stagedItems may be passed to the business importer. The sender's package is untouched.
-    func stagePackage(at packageURL: URL, stagingRoot: URL) throws -> GaoValidatedActionPackage {
+    func stagePackage(at packageURL: URL, stagingRoot: URL,
+                      reuse: (GaoActionManifest, String) throws -> GaoValidatedActionPackage? = { _, _ in nil }) throws -> GaoValidatedActionPackage {
         guard packageURL.pathExtension.lowercased() == "gaoaction" else { throw GaoActionError.invalidManifest }
         let packageFD = try GaoSecureFD.openDirectory(packageURL, requireOwnedFinal: true)
         defer { close(packageFD) }
-        return try stagePackage(in: packageFD, stagingRoot: stagingRoot)
+        return try stagePackage(in: packageFD, stagingRoot: stagingRoot, reuse: reuse)
     }
 
     /// The descriptor owns the selected package directory across manifest checks and payload copying.
     func stagePackage(in packageFD: Int32, stagingRoot: URL, requirePrivate: Bool = false,
-                      checkManifest: (GaoActionManifest) throws -> Void = { _ in }) throws -> GaoValidatedActionPackage {
+                      checkManifest: (GaoActionManifest) throws -> Void = { _ in },
+                      reuse: (GaoActionManifest, String) throws -> GaoValidatedActionPackage? = { _, _ in nil }) throws -> GaoValidatedActionPackage {
         let manifestFD = try GaoSecureFD.openRegularFile(at: packageFD, name: "manifest.json")
         defer { close(manifestFD) }
         let beforeManifest = try GaoSecureFD.stat(manifestFD)
@@ -349,13 +368,20 @@ struct GaoActionPackageValidator {
         let data = try GaoSecureFD.readBounded(manifestFD, maximum: limits.maximumManifestBytes)
         guard GaoSecureFD.unchanged(beforeManifest, try GaoSecureFD.stat(manifestFD)) else { throw GaoActionError.sourceChanged }
         let manifest = try validateManifestData(data)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         try checkManifest(manifest)
         let payloadFD = try GaoSecureFD.openChildDirectory(at: packageFD, name: "payload", owned: true)
         defer { close(payloadFD) }
         if requirePrivate { try GaoSecureFD.checkPrivatePermissions(payloadFD) }
-        let staging = try GaoSecureFD.makePrivateChild(in: stagingRoot, name: UUID().uuidString)
+        let prior = try reuse(manifest, digest)
+        let staging = prior == nil ? try GaoSecureFD.makePrivateChild(in: stagingRoot, name: UUID().uuidString) : nil
         var succeeded = false
-        defer { close(staging.fd); if !succeeded { try? FileManager.default.removeItem(at: staging.url) } }
+        defer {
+            if let staging {
+                close(staging.fd)
+                if !succeeded { try? FileManager.default.removeItem(at: staging.url) }
+            }
+        }
         var copied: [GaoStagedActionItem] = []
         var total: Int64 = 0
         for item in manifest.items {
@@ -369,23 +395,27 @@ struct GaoActionPackageValidator {
             let ext = (item.relativePath as NSString).pathExtension
             let suffix = ext.range(of: "^[A-Za-z0-9]{1,16}$", options: .regularExpression) == nil ? "" : "." + ext
             let filename = UUID().uuidString + suffix
-            let destination = try GaoSecureFD.createFile(at: staging.fd, name: filename)
-            do {
-                let bytes = try GaoSecureFD.stream(source, into: destination, expectedCount: item.byteCount, maximum: limits.maximumPayloadBytes - total)
-                guard GaoSecureFD.unchanged(before, try GaoSecureFD.stat(source)) else { throw GaoActionError.sourceChanged }
-                guard bytes.count == item.byteCount else { throw GaoActionError.byteCountMismatch }
-                guard bytes.sha256 == item.sha256.lowercased() else { throw GaoActionError.checksumMismatch }
-                total += bytes.count
+            let destination = try staging.map { try GaoSecureFD.createFile(at: $0.fd, name: filename) }
+            defer { if let destination { close(destination) } }
+            let bytes = try GaoSecureFD.stream(source, into: destination, expectedCount: item.byteCount, maximum: limits.maximumPayloadBytes - total)
+            guard GaoSecureFD.unchanged(before, try GaoSecureFD.stat(source)) else { throw GaoActionError.sourceChanged }
+            guard bytes.count == item.byteCount else { throw GaoActionError.byteCountMismatch }
+            guard bytes.sha256 == item.sha256.lowercased() else { throw GaoActionError.checksumMismatch }
+            total += bytes.count
+            if let staging, let destination {
                 guard fsync(destination) == 0 else { throw GaoActionError.ioFailure }
-                close(destination)
-            } catch { close(destination); throw error }
-            copied.append(.init(item: item, url: staging.url.appendingPathComponent(filename)))
+                copied.append(.init(item: item, url: staging.url.appendingPathComponent(filename)))
+            }
         }
         guard GaoSecureFD.unchanged(beforeManifest, try GaoSecureFD.stat(manifestFD)) else { throw GaoActionError.sourceChanged }
         succeeded = true
+        if let prior {
+            return .init(manifest: manifest, stagingDirectory: prior.stagingDirectory, stagedItems: prior.stagedItems,
+                         manifestSHA256: digest, rawManifest: data, archivedOCRResultID: prior.archivedOCRResultID)
+        }
+        guard let staging else { throw GaoActionError.ioFailure }
         return .init(manifest: manifest, stagingDirectory: staging.url, stagedItems: copied,
-                     manifestSHA256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(),
-                     rawManifest: data)
+                     manifestSHA256: digest, rawManifest: data)
     }
 }
 

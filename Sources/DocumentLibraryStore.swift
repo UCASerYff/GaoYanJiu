@@ -574,12 +574,21 @@ struct PendingOCRReturn: Identifiable, Equatable {
     let sourceDocumentIDs: [String]
     let receivedAt: Date
 
-    init?(_ session: ResearchExchangeSession) {
-        guard let receipt = session.ocrReturn, session.appliedResults?[receipt.resultID] == nil else { return nil }
+    private init(_ session: ResearchExchangeSession, receipt: ResearchOCRReturnReceipt) {
         id = receipt.resultID
         requestID = session.requestID
         sourceDocumentIDs = Array(Set(session.sources.compactMap(\.documentID))).sorted()
         receivedAt = receipt.receivedAt
+    }
+
+    static func pending(_ session: ResearchExchangeSession) -> [Self] {
+        var staged = session.ocrStages ?? [:]
+        if let receipt = session.ocrReturn { staged[receipt.resultID] = receipt }
+        return staged.values.compactMap { receipt in
+            guard session.appliedResults?[receipt.resultID] == nil,
+                  ["completed", "partial"].contains(session.resultStatuses?[receipt.resultID] ?? "") else { return nil }
+            return Self(session, receipt: receipt)
+        }
     }
 }
 
@@ -610,7 +619,9 @@ extension DocumentLibraryStore {
 
     @discardableResult
     func receiveExchangeResultForReview(at url: URL) throws -> PendingExchangeResultReview {
-        let review = makeExchangeResultReview(try exchangeClient.receiveResult(at: url))
+        let result = try exchangeClient.receiveResult(at: url)
+        appendOCRSummaries(PendingOCRReturn.pending(result.session))
+        let review = makeExchangeResultReview(result)
         pendingExchangeResultReview = review
         return review
     }
@@ -620,8 +631,9 @@ extension DocumentLibraryStore {
         var canApply = ["completed", "partial"].contains(status) && result.session.action != .openDocument
             && (!result.package.stagedItems.isEmpty || !result.selectedReferences.isEmpty)
             && result.ocrSourcesCurrent
+            && !(result.businessApplied && result.session.action == .ocrFiles)
         var pages: [String: [DocumentProvenance.Page]] = [:], pageErrors: [String: String] = [:]
-        for output in result.ocrOutputs {
+        for output in result.ocrOutputs where !result.businessApplied {
             do { pages[output.itemID] = try ocrPagesForReview(for: output, allOutputs: result.ocrOutputs) }
             catch { pageErrors[output.itemID] = error.localizedDescription; canApply = false }
         }
@@ -657,7 +669,7 @@ extension DocumentLibraryStore {
         defer { openingOCRReview = false }
         let client = exchangeClient
         let result = try await Task.detached(priority: .userInitiated) {
-            try client.stagedReturnedOCR(requestID: summary.requestID)
+            try client.stagedOCR(requestID: summary.requestID, resultID: summary.id)
         }.value
         guard let result, !result.businessApplied, result.package.manifest.requestID == summary.id else {
             removePendingOCRResult(resultID: summary.id)
@@ -679,6 +691,12 @@ extension DocumentLibraryStore {
             ocrReturnMonitor?.cancel()
             ocrReturnMonitor = nil
         }
+    }
+
+    private func appendOCRSummaries(_ candidates: [PendingOCRReturn]) {
+        let existing = Set(pendingOCRReturns.map(\.id))
+        let additions = candidates.filter { !existing.contains($0.id) }
+        if !additions.isEmpty { pendingOCRReturns = (pendingOCRReturns + additions).sorted { $0.receivedAt > $1.receivedAt } }
     }
 
     func resumeOCRReturnsIfActive() {
@@ -713,10 +731,11 @@ extension DocumentLibraryStore {
                 }
             }
             if reload {
-                let sessions = await Task.detached(priority: .utility) { try? client.ocrReturnSessions() }.value
+                let writable = libraryIsWritable()
+                let sessions = await Task.detached(priority: .utility) { try? client.ocrReturnSessions(allowCleanup: writable) }.value
                 guard ocrReturnMonitorID == monitorID, !Task.isCancelled else { return }
                 if let sessions {
-                    let summaries = sessions.compactMap(PendingOCRReturn.init).sorted { $0.receivedAt > $1.receivedAt }
+                    let summaries = sessions.flatMap(PendingOCRReturn.pending).sorted { $0.receivedAt > $1.receivedAt }
                     if summaries != pendingOCRReturns { pendingOCRReturns = summaries }
                     let returned = Set(sessions.filter { $0.ocrReturn != nil }.map(\.requestID))
                     waitingOCRRequests.removeAll { returned.contains($0.requestID) }
@@ -737,9 +756,7 @@ extension DocumentLibraryStore {
                 guard ocrReturnMonitorID == monitorID, !Task.isCancelled else { return }
                 let finished = Set(staged.map(\.requestID))
                 waitingOCRRequests.removeAll { finished.contains($0.requestID) }
-                let existing = Set(pendingOCRReturns.map(\.id))
-                let additions = staged.compactMap(PendingOCRReturn.init).filter { !existing.contains($0.id) }
-                if !additions.isEmpty { pendingOCRReturns = (pendingOCRReturns + additions).sorted { $0.receivedAt > $1.receivedAt } }
+                appendOCRSummaries(staged.flatMap(PendingOCRReturn.pending))
                 guard !waitingOCRRequests.isEmpty else { return }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }

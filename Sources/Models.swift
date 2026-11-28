@@ -661,6 +661,10 @@ struct TrashItem: Codable, Hashable, Identifiable {
     var funding: FundingRecord? = nil
     var attachment: WorkAttachment? = nil
     var parentID: String? = nil
+
+    var isLegacyReadOnly: Bool {
+        kind == .project || kind == .funding || project != nil || funding != nil
+    }
 }
 
 struct ExtractedPaper: Codable {

@@ -955,6 +955,63 @@ struct ResearchProductIntegration {
         try require(PortalPresentation.accessibilityValue(for: healthy, now: now) == AppLocalization.text("最近同步正常"), "健康门户辅助状态错误")
         try require(PortalPresentation.accessibilityValue(for: stale, now: now) == AppLocalization.text("历史状态，需刷新"), "过期门户辅助状态错误")
         try require(PortalPresentation.accessibilityValue(for: failed, now: now) == AppLocalization.text("同步有错误"), "错误门户辅助状态错误")
+
+        var attempts = PortalRefreshAttempts()
+        let old = PortalRefreshAttempts.Attempt(generation: attempts.generation, isLast: false)
+        try require(attempts.begin(old), "First portal extraction did not start")
+        try require(!attempts.begin(old), "Portal extraction overlapped with a running attempt")
+        attempts.navigationChanged()
+        let current = PortalRefreshAttempts.Attempt(generation: attempts.generation, isLast: false)
+        let final = PortalRefreshAttempts.Attempt(generation: attempts.generation, isLast: true)
+        try require(!attempts.begin(old), "A queued attempt for the previous page still started")
+        try require(!attempts.begin(current) && !attempts.begin(final), "The new page escaped single-flight extraction")
+        let staleCompletion = attempts.complete(old)
+        try require(!staleCompletion.isCurrent && staleCompletion.next == final, "Late extraction was accepted or lost the final retry")
+        try require(attempts.begin(final) && attempts.complete(final).isCurrent, "The current page could not resume extraction")
+
+        let (store, _) = try makeStore()
+        store.portals = [healthy]
+        let alreadyOpen = store.portalRemovalGeneration
+        try require(store.allowsPortalImport(publisher: healthy.publisher, connectedPortalID: healthy.id,
+                                            openedAtGeneration: alreadyOpen, pageURL: healthy.url), "Saved portal could not import before deletion")
+        let redirectedURL = "https://journals.example.edu/renamed/submissions"
+        var redirect = ExtractionResult(site: healthy.publisherName, url: redirectedURL, checkedAt: GaoActionISO8601.string(now),
+                                        papers: [ExtractedPaper(id: "BOUND-21", title: "Synthetic redirected manuscript", journal: "Fixture Journal",
+                                                                status: "Submitted", statusSince: nil, statusSinceSource: nil, submissionHistory: nil)])
+        let imported = try unwrap(store.mergePortalImport(redirect, publisher: healthy.publisher, connectedPortalID: healthy.id,
+                                                          openedAtGeneration: alreadyOpen), "Connected portal could not import its redirected page")
+        try require(imported.portal.id == healthy.id && imported.portal.url == redirectedURL && store.portals.count == 1,
+                    "Redirect created a duplicate portal instead of retaining the selected account")
+        redirect.papers[0].status = "Under Review"
+        _ = store.mergePortalImport(redirect, publisher: healthy.publisher, connectedPortalID: nil, openedAtGeneration: alreadyOpen)
+        try require(store.portals.count == 1 && store.papers.count == 1 && store.papers[0].sourceID == healthy.id &&
+                    store.papers[0].status == "Under Review", "Reopening the redirected address duplicated its source or manuscript")
+        var other = portal(lastChecked: nil, lastError: nil)
+        other.url = "https://journals.example.edu/different-journal/"
+        other.identity = "journals.example.edu/different-journal"
+        store.portals.append(other)
+        var otherPage = redirect
+        otherPage.url = other.url
+        try require(store.mergePortalImport(otherPage, publisher: healthy.publisher, connectedPortalID: healthy.id,
+                                            openedAtGeneration: alreadyOpen) == nil,
+                    "A connected account captured a different saved portal's manuscripts")
+        let otherImport = try unwrap(store.mergePortalImport(otherPage, publisher: other.publisher, connectedPortalID: other.id,
+                                                             openedAtGeneration: alreadyOpen), "A deliberately selected second account could not import")
+        try require(otherImport.portal.id == other.id && Set(store.papers.map(\.sourceID)) == [healthy.id, other.id],
+                    "Manuscripts from separately selected accounts were mixed")
+        store.removePortal(healthy)
+        let removedPage = "https://journals.example.edu/ojs/dashboard"
+        try require(!store.allowsPortalImport(publisher: healthy.publisher, connectedPortalID: healthy.id,
+                                             openedAtGeneration: alreadyOpen, pageURL: healthy.url), "Deleted portal still permits an explicit or queued capture")
+        try require(!store.allowsPortalImport(publisher: healthy.publisher, connectedPortalID: nil,
+                                             openedAtGeneration: alreadyOpen, pageURL: removedPage), "An open importer can resurrect the removed portal identity")
+        try require(store.mergePortalImport(redirect, publisher: healthy.publisher, connectedPortalID: nil,
+                                            openedAtGeneration: alreadyOpen) == nil,
+                    "An open importer can resurrect the removed portal from its redirected address")
+        try require(store.allowsPortalImport(publisher: healthy.publisher, connectedPortalID: nil,
+                                            openedAtGeneration: alreadyOpen, pageURL: "https://journals.example.edu/different-journal/"), "Deletion blocked a distinct portal")
+        try require(store.allowsPortalImport(publisher: healthy.publisher, connectedPortalID: nil,
+                                            openedAtGeneration: store.portalRemovalGeneration, pageURL: removedPage), "A new explicit connection cannot restore access")
     }
 
     static func main() async {

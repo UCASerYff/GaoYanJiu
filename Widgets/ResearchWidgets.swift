@@ -146,7 +146,7 @@ struct StatisticsContentView: View {
     private func achievements(_ snapshot: ResearchWidgetSnapshot, height: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 12) {
             distribution(snapshot.categories, title: snapshot.english ? "Categories" : "成果类别", color: .blue, height: height)
-            distribution(snapshot.authors, title: snapshot.english ? "Authorship" : "我的署名", color: .teal, height: height)
+            distribution(snapshot.authors.filter { $0.count > 0 }, title: snapshot.english ? "Authorship" : "我的署名", color: .teal, height: height)
         }
     }
 

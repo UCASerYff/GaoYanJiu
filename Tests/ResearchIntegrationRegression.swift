@@ -6,7 +6,7 @@ import Foundation
     @MainActor static func main() async throws {
         guard CommandLine.arguments.count == 2 else { fatalError("one directed case required") }
         switch CommandLine.arguments[1] {
-        case "funding.readonly": ResearchTrashPersistenceRegression.main()
+        case "legacy.readonly": ResearchTrashPersistenceRegression.main()
         case "startup": try await StartupMaintenanceRegression.main()
         default: fatalError("unsupported directed integration case")
         }

@@ -279,7 +279,9 @@ struct LibraryLoadSafetyRegression {
                                   store: PaperStore, round: Int) throws -> PendingExchangeResultReview {
         var manifest = template.result.package.manifest
         manifest.requestID = UUID().uuidString
-        let files = Dictionary(uniqueKeysWithValues: template.result.package.stagedItems.map { ($0.item.id, $0.url) })
+        let sender = fixture.directory.appendingPathComponent("ProviderOutgoing")
+            .appendingPathComponent(template.id + ".gaoaction")
+        let files = Dictionary(uniqueKeysWithValues: manifest.items.map { ($0.id, sender.appendingPathComponent($0.relativePath)) })
         for index in manifest.items.indices {
             let ext = (manifest.items[index].relativePath as NSString).pathExtension
             manifest.items[index].relativePath = "payload/rewrap-\(UUID().uuidString)/nested-\(UUID().uuidString)/\(UUID().uuidString).\(ext)"
@@ -393,6 +395,10 @@ struct LibraryLoadSafetyRegression {
             let first = try await fixture.store.documentLibrary.applyExchangeResult(firstReview, userApproved: true)
             try require(first.importedCount == 3 && first.duplicateCount == 0 && !first.replayed && Set(first.documentIDs).count == 3,
                         "first approved OCR did not import exactly3 unique derived IDs")
+            try require(firstReview.result.package.stagedItems.allSatisfy { !FileManager.default.fileExists(atPath: $0.url.path) },
+                        "approved copies survive despite archived replay evidence")
+            let intakeRoot = ResearchExchangePaths.root.appendingPathComponent("Incoming")
+            let originalStageFolders = try FileManager.default.contentsOfDirectory(atPath: intakeRoot.path).sorted()
             try require(!FileManager.default.fileExists(atPath: ResearchExchangePaths.root.appendingPathComponent("Snapshots").path),
                         "Approved OCR created a recovery snapshot")
             let firstIntent = try unwrap(fixture.store.documentLibrary.exchangeClient.loadSession(request.requestID)
@@ -415,6 +421,10 @@ struct LibraryLoadSafetyRegression {
                 try require(seenResults.insert(review.id).inserted && seenNonces.insert(review.result.package.manifest.nonce).inserted &&
                             seenLifetimes.insert(review.result.package.manifest.expiresAt).inserted,
                             "each repeated normal Send must use a fresh transport envelope")
+                try require(review.result.package.archivedOCRResultID != nil &&
+                            review.result.package.stagedItems.allSatisfy { $0.url.path.hasPrefix(LibraryPaths.managedDocuments.path + "/") } &&
+                            (try FileManager.default.contentsOfDirectory(atPath: intakeRoot.path).sorted()) == originalStageFolders,
+                            "fresh wrapper duplicated the prior approved payload instead of using archive evidence")
                 let replay = try await current.documentLibrary.applyExchangeResult(review, userApproved: true)
                 try require(replay.importedCount == 0 && replay.duplicateCount == 3 && replay.replayed && replay.documentIDs == first.documentIDs,
                             "fresh repack must return0 imports/3 duplicates/replayed and the original3 IDs")
@@ -444,14 +454,17 @@ struct LibraryLoadSafetyRegression {
                 to: ResearchExchangePaths.root.appendingPathComponent("Sessions/" + request.requestID + ".json"))
             try require(try client.loadSession(request.requestID).resultIntents?[firstReview.id]?.semanticFingerprintV2 == nil,
                         "legacy fixture accidentally retained a v2 fingerprint")
-            let review = try repackedOCRReview(fixture, template: firstReview, store: fixture.store, round: 4)
             let raw = try Data(contentsOf: fixture.disk.libraryURL), sealed = try sealedOCRState(fixture)
             var rejectedLegacy = false
-            do { _ = try await fixture.store.documentLibrary.applyExchangeResult(review, userApproved: true) }
+            do {
+                let review = try repackedOCRReview(fixture, template: firstReview, store: fixture.store, round: 4)
+                _ = try await fixture.store.documentLibrary.applyExchangeResult(review, userApproved: true)
+            }
             catch ResearchDocumentImportError.legacyResultReviewRequired { rejectedLegacy = true }
+            catch ResearchExchangeClientError.resultIntentConflict { rejectedLegacy = true }
             try require(rejectedLegacy, "unproven legacy fresh envelope was silently folded or imported")
-            try require(try client.loadSession(request.requestID).appliedResults?[review.id] == nil &&
-                        client.loadSession(request.requestID).resultIntents?[review.id] == nil,
+            let rejectedSession = try client.loadSession(request.requestID)
+            try require(rejectedSession.appliedResults?.count == 1 && rejectedSession.resultIntents?.count == 1,
                         "legacy refusal created a new intent/applied receipt")
             try assertRepackedOCRPreserved(fixture, store: fixture.store, ids: first.documentIDs, libraryBytes: raw, sealed: sealed)
         }
@@ -499,12 +512,15 @@ struct LibraryLoadSafetyRegression {
                         restored.appliedResults?[review.id]?.importedDocumentIDs == first.documentIDs,
                         "exact legacy recovery receipt changed job or document IDs")
             try assertRepackedOCRPreserved(fixture, store: fixture.store, ids: first.documentIDs, libraryBytes: raw, sealed: sealed)
-            let fresh = try repackedOCRReview(fixture, template: review, store: fixture.store, round: 6)
             var rejectedFresh = false
-            do { _ = try await fixture.store.documentLibrary.applyExchangeResult(fresh, userApproved: true) }
+            do {
+                let fresh = try repackedOCRReview(fixture, template: review, store: fixture.store, round: 6)
+                _ = try await fixture.store.documentLibrary.applyExchangeResult(fresh, userApproved: true)
+            }
             catch ResearchDocumentImportError.legacyResultReviewRequired { rejectedFresh = true }
+            catch ResearchExchangeClientError.resultIntentConflict { rejectedFresh = true }
             try require(rejectedFresh, "exact legacy receipt repair incorrectly authorized a different fresh wrapper")
-            try require(try client.loadSession(request.requestID).appliedResults?[fresh.id] == nil,
+            try require(try client.loadSession(request.requestID).appliedResults?.count == 1,
                         "unknown fresh legacy wrapper acquired an applied receipt")
             try assertRepackedOCRPreserved(fixture, store: fixture.store, ids: first.documentIDs, libraryBytes: raw, sealed: sealed)
         }
@@ -599,6 +615,7 @@ struct LibraryLoadSafetyRegression {
                 let fixture = try ocrFixture(directory)
                 let (request, firstReview) = try ocrReview(fixture)
                 let first = try await fixture.store.documentLibrary.applyExchangeResult(firstReview, userApproved: true)
+                let review = try repackedOCRReview(fixture, template: firstReview, store: fixture.store, round: 5)
                 let id = try unwrap(first.documentIDs.first, "completed replay negative seed has no derived IDs")
                 let document = try unwrap(fixture.store.managedDocuments.first { $0.id == id }, "completed replay negative seed record absent")
                 if mutation == "derived-file" {
@@ -614,7 +631,6 @@ struct LibraryLoadSafetyRegression {
                     fixture.store.managedDocuments[index].contentText = "Damaged stale index text with a surviving timestamp"
                     try fixture.store.saveThrowing()
                 }
-                let review = try repackedOCRReview(fixture, template: firstReview, store: fixture.store, round: 5)
                 let raw = try Data(contentsOf: fixture.disk.libraryURL), sealed = try sealedOCRState(fixture)
                 var conflicted = false
                 do { _ = try await fixture.store.documentLibrary.applyExchangeResult(review, userApproved: true) }
@@ -1007,7 +1023,7 @@ struct LibraryLoadSafetyRegression {
             try write(original, legacy.appendingPathComponent("library.json"))
             try write(attachment, legacy.appendingPathComponent("Attachments/fixture.bin"))
             let loadedResult = disk.loadLibrary { _, _ in }
-            guard case .loaded(_, _, true, _) = loadedResult else { throw Failure(description: "legacy copy not reported") }
+            guard case .loaded(_, _, true) = loadedResult else { throw Failure(description: "legacy copy not reported") }
             try require(try Data(contentsOf: disk.libraryURL) == original, "legacy JSON copy differs")
             try require(try Data(contentsOf: disk.applicationSupportURL.appendingPathComponent("Attachments/fixture.bin")) == attachment, "legacy attachment missing")
             try require(try Data(contentsOf: legacy.appendingPathComponent("library.json")) == original, "legacy original changed")

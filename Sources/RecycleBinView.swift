@@ -7,17 +7,18 @@ struct RecycleBinView: View {
     @State private var pendingPermanentDeleteID: String?
 
     var body: some View {
+        let protectedIDs = store.trashStore.protectedLegacyIDs
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(AppLocalization.text("回收站"))
                         .font(.title2.weight(.semibold))
-                    Text(AppLocalization.text("删除的记录和文件保留30天，可恢复到原位置。原资金回收项作为迁移依据只读保留。"))
+                    Text(AppLocalization.text("日常删除的记录和附件保留 30 天。历史项目和资金记录只读保留。"))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if !store.trashItems.isEmpty {
+                if store.trashItems.contains(where: { !protectedIDs.contains($0.id) }) {
                     Button(AppLocalization.text("清空回收站"), role: .destructive) { confirmEmpty = true }
                 }
                 Button(AppLocalization.text("完成")) { dismiss() }
@@ -35,7 +36,7 @@ struct RecycleBinView: View {
                         .accessibilityHidden(true)
                     Text(AppLocalization.text("回收站为空"))
                         .font(.title3.weight(.semibold))
-                    Text(AppLocalization.text("删除论文、成果、项目、文件夹、文件、证书或资金记录后，会先出现在这里。"))
+                    Text(AppLocalization.text("删除论文、成果、文件夹、文件或证书后，会先出现在这里。"))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 520)
@@ -64,8 +65,8 @@ struct RecycleBinView: View {
                                     .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if ResearchFundingHandoff.protectsTrash(kind: item.kind.rawValue, containsFunding: item.funding != nil) {
-                                    Text(AppLocalization.text("资金迁移依据（只读）")).foregroundStyle(.secondary)
+                                if protectedIDs.contains(item.id) {
+                                    Text(AppLocalization.text("只读保留")).foregroundStyle(.secondary)
                                 } else {
                                     Button(AppLocalization.text("恢复")) { store.restoreTrashItem(id: item.id) }
                                         .buttonStyle(.borderedProminent)
@@ -89,7 +90,7 @@ struct RecycleBinView: View {
             Button(AppLocalization.text("取消"), role: .cancel) {}
             Button(AppLocalization.text("彻底删除"), role: .destructive) { store.emptyTrash() }
         } message: {
-            Text(AppLocalization.text("除原资金迁移依据外，回收站中的记录和文件将永久删除，无法恢复。"))
+            Text(AppLocalization.text("可删除的记录和文件将永久删除。历史项目和资金记录会保留。"))
         }
         .alert(AppLocalization.text("彻底删除该记录？"), isPresented: Binding(
             get: { pendingPermanentDeleteID != nil },

@@ -5,10 +5,10 @@ Run before and after installation, then compare the complete JSON output:
 
   python3 scripts/upgrade_data.py inspect
 
-The original data paths never change. This tool does not restore, migrate,
-install, delete, or copy live data into persistent storage. SQLite checks use
-automatically deleted temporary copies. Only aggregate counts and SHA-256
-integrity digests are printed; business content and credentials stay private.
+The original data paths never change. Exit the application before inspecting.
+The tool opens SQLite in place and stops if it encounters an uncheckpointed WAL
+or a rollback journal requiring recovery. Only aggregate counts and SHA-256
+integrity digests are printed.
 """
 
 from __future__ import annotations
@@ -23,13 +23,10 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
-from urllib.parse import quote
 
 
 FORMAT = 1
@@ -147,35 +144,6 @@ def inventory(root: Path) -> dict:
             relative = entry.relative_to(root).as_posix()
             files[relative] = {"sha256": file_hash(entry), "bytes": metadata.st_size}
     return {"files": files, "directories": sorted(directories)}
-
-
-def private_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags, 0o600), "wb") as target:
-        target.write(data)
-        target.flush()
-        os.fsync(target.fileno())
-
-
-def mirror(source: Path, target: Path, listing: dict) -> None:
-    target.mkdir(mode=0o700, parents=True)
-    for relative in listing["directories"]:
-        (target / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
-    for relative, expected in listing["files"].items():
-        original, destination = source / relative, target / relative
-        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(original, flags), "rb") as reader:
-            if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
-                fail("unsupported_file_type")
-            with destination.open("xb") as writer:
-                os.chmod(destination, 0o600)
-                shutil.copyfileobj(reader, writer, 1024 * 1024)
-                writer.flush()
-                os.fsync(writer.fileno())
-        if file_hash(destination) != expected["sha256"]:
-            fail("snapshot_copy_checksum_failed")
 
 
 def component(value: object) -> str:
@@ -397,11 +365,11 @@ def preferences(preferences_dir: Path | None) -> dict:
     return result
 
 
-def sqlite_snapshots(roots: dict[str, Path], listings: dict, target: Path) -> dict:
-    databases = {}
+def verify_sqlite_databases(roots: dict[str, Path], listings: dict) -> int:
+    database_count = 0
     for namespace, root in roots.items():
         files = listings[namespace]["files"]
-        for relative, metadata in files.items():
+        for relative in files:
             source = root / relative
             with source.open("rb") as handle:
                 sqlite_header = handle.read(16) == b"SQLite format 3\0"
@@ -409,48 +377,33 @@ def sqlite_snapshots(roots: dict[str, Path], listings: dict, target: Path) -> di
                 if source.suffix.lower() in (".sqlite", ".sqlite3"):
                     fail("invalid_sqlite_header")
                 continue
-            # Preserve raw db/WAL/SHM in the payload. Open a disposable copy so
-            # SQLite can update its shared-memory files without touching live
-            # data or changing the byte-for-byte archive.
-            with tempfile.TemporaryDirectory(prefix="gao-research-sqlite-") as scratch:
-                scratch_path = Path(scratch)
-                copied = scratch_path / "database"
-                shutil.copyfile(source, copied)
-                for suffix in ("-wal", "-shm", "-journal"):
-                    sidecar = relative + suffix
-                    if sidecar in files:
-                        shutil.copyfile(root / sidecar, Path(str(copied) + suffix))
-                uri = "file:" + quote(str(copied), safe="/") + "?mode=ro"
-                destination = target / namespace / relative
-                destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                with closing(sqlite3.connect(uri, uri=True, timeout=10)) as reader:
-                    if reader.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                        fail("sqlite_source_integrity_failed")
-                    with closing(sqlite3.connect(destination)) as writer:
-                        reader.backup(writer)
-                        writer.commit()
-                os.chmod(destination, 0o600)
-                check_sqlite(destination)
-                databases[namespace + "/" + relative] = {
-                    "sha256": file_hash(destination), "bytes": destination.stat().st_size,
-                }
-    return databases
+            if files.get(relative + "-wal", {}).get("bytes", 0) > 0:
+                # SQLite's platform VFS can ignore WAL frames in immutable
+                # mode. Report the need for a checkpoint rather than certifying
+                # an older snapshot or letting SQLite modify its sidecars.
+                fail("sqlite_wal_checkpoint_required")
+            journal = relative + "-journal"
+            if journal in files:
+                with (root / journal).open("rb") as handle:
+                    if any(handle.read(8)):
+                        fail("sqlite_rollback_recovery_required")
+            # The app must be stopped. A second inventory rejects changes while
+            # checking. Immutable mode avoids writes, including SHM sidecars.
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+                connection.execute("PRAGMA temp_store=MEMORY")
+                if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                    fail("sqlite_source_integrity_failed")
+            database_count += 1
+    return database_count
 
 
-def check_sqlite(path: Path) -> None:
-    uri = "file:" + quote(str(path), safe="/") + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
-        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            fail("sqlite_snapshot_integrity_failed")
-
-
-def resolve_roots(args, saved: dict | None = None) -> dict[str, Path]:
+def resolve_roots(args) -> dict[str, Path]:
     home = Path.home()
     defaults = {"research": home / "Library/Application Support/GaoSeries/Research",
                 "app_group": home / "Library/Group Containers/5G96498KGJ.com.academic-achievement.manager"}
     result = {}
     for name, argument in (("research", args.research_root), ("app_group", args.group_root)):
-        selected = argument or (saved[name] if saved else defaults[name])
+        selected = argument or defaults[name]
         path = Path(selected).expanduser().absolute()
         if path.is_symlink() or path.resolve() != path:
             # Resolve the OS /var -> /private/var alias for fixture paths, but
@@ -485,10 +438,7 @@ def inspect_live(args) -> dict:
     statistics = None
     if "statistics.json" in listings["app_group"]["files"]:
         statistics = statistics_digest(roots["app_group"] / "statistics.json")
-    # SQLite integrity checks use disposable temporary copies because read-only
-    # recovery can update WAL/SHM sidecars. The temporary directory is deleted.
-    with tempfile.TemporaryDirectory(prefix="gao-research-inspect-") as scratch:
-        databases = sqlite_snapshots(roots, listings, Path(scratch) / "sqlite")
+    sqlite_count = verify_sqlite_databases(roots, listings)
     if {name: inventory(root) for name, root in roots.items()} != listings:
         fail("live_data_changed_during_inspection")
     if preferences(preferences_dir) != settings:
@@ -496,7 +446,7 @@ def inspect_live(args) -> dict:
     integrity = digest(canonical({"sources": listings, "library": summary,
                                   "preferences": setting_hashes, "widget_statistics": statistics}))
     return {"ok": True, "command": "inspect", "integrity_sha256": integrity,
-            "counts": public_counts(listings, summary, len(databases))}
+            "counts": public_counts(listings, summary, sqlite_count)}
 
 
 def main() -> int:

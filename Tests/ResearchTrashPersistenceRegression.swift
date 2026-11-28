@@ -243,10 +243,13 @@ struct ResearchTrashPersistenceRegression {
         switch name {
         case "unsaved-memory":
             let now = Date()
-            f.store.projects.append(ResearchProject(id: "pending-memory", title: "Earlier unsaved edit", content: "synthetic", steps: [], createdAt: now, updatedAt: now))
+            var pending = f.store.existingWorks[0]
+            pending.id = "pending-memory"
+            pending.title = "Earlier unsaved edit"
+            f.store.existingWorks.append(pending)
             f.repo.failure = .beforeSave; f.delete()
-            try require(f.store.projects.contains { $0.id == "pending-memory" }, "Pre-existing unsaved edit was discarded")
-            try require(try !durable(f.repo).projects.contains { $0.id == "pending-memory" }, "Failed transaction unexpectedly saved earlier edit")
+            try require(f.store.existingWorks.contains { $0.id == "pending-memory" }, "Pre-existing unsaved edit was discarded")
+            try require(try !durable(f.repo).existingWorks.contains { $0.id == "pending-memory" }, "Failed transaction unexpectedly saved earlier edit")
             try require(try f.memoryActive() && Data(contentsOf: f.active!) == bytes, "Failed operation was not rolled back independently")
         case "external-cas":
             var external = try durable(f.repo); let now = Date()
@@ -316,7 +319,7 @@ struct ResearchTrashPersistenceRegression {
         default: throw Failure(description: "Unknown edge case")
         }
     }
-    static func fundingReadOnly() throws {
+    static func legacyRecordsReadOnly() throws {
         let repo = FaultingDiskRepository()
         try repo.disk.initializeNewLibraryAfterUserConfirmation()
         let date = Date(timeIntervalSince1970: 1_700_000_000)
@@ -326,40 +329,53 @@ struct ResearchTrashPersistenceRegression {
         var deleted = active; deleted.id = "deleted-funding"
         let expired = TrashItem(id: "funding-trash", kind: .funding, title: "Original funding trash",
             deletedAt: date, funding: deleted)
-        let other = TrashItem(id: "other-trash", kind: .project, title: "Other removable record",
+        let project = ResearchProject(id: "original-project", title: "Project", content: "Original",
+            steps: [], createdAt: date, updatedAt: date, sortOrder: 19)
+        let oldProject = TrashItem(id: "project-trash", kind: .project, title: "Original project trash", deletedAt: date)
+        let wrappedProject = TrashItem(id: "wrapped-project", kind: .submission, title: "Legacy wrapper",
+            deletedAt: date, project: project)
+        let archived = [expired, oldProject, wrappedProject]
+        let other = TrashItem(id: "other-trash", kind: .submission, title: "Other removable record",
             deletedAt: Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 86_400))
         var initial = try durable(repo)
-        initial.fundingRecords = [active]; initial.trashItems = [expired, other]
+        initial.fundingRecords = [active]
+        initial.projects = [project]
+        initial.trashItems = archived + [other]
         try repo.disk.saveLibrary(initial)
         let store = PaperStore(repository: repo)
         let before = try Data(contentsOf: repo.libraryURL)
-        try require(store.fundingRecords == [active] && store.trashItems == [expired, other], "Fixture baseline differs after the repository ISO8601 round trip")
-        try require(store.trashItems.contains(expired), "Startup expiry purged a funding migration source")
-        for _ in 0..<2 {
-            _ = store.saveFundingRecord(existingID: active.id, name: "Changed", amount: 999, year: 2027, months: [2], receivingAccount: "Changed")
-            _ = store.saveFundingRecord(existingID: nil, name: "New", amount: 999, year: 2027, months: [2], receivingAccount: "New")
-            store.deleteFundingRecord(active); store.moveFundingToTrash(active)
-            store.restoreTrashItem(id: expired.id); store.permanentlyDeleteTrashItem(id: expired.id)
+        try require(store.fundingRecords == [active] && store.projects == [project], "Opening changed archived active records")
+        try require(store.trashItems == archived + [other], "Startup expiry purged a historical record")
+        for item in archived {
+            store.restoreTrashItem(id: item.id)
+            store.permanentlyDeleteTrashItem(id: item.id)
         }
-        try require(try Data(contentsOf: repo.libraryURL) == before, "Funding mutation path changed durable source")
-        try require(store.fundingRecords == [active] && store.trashItems == [expired, other], "Funding mutation changed memory")
-        try require(store.lastError != nil, "Read-only funding action silently succeeded")
+        try require(try Data(contentsOf: repo.libraryURL) == before, "Legacy mutation path changed durable source")
+        try require(store.fundingRecords == [active] && store.projects == [project] && store.trashItems == archived + [other],
+            "Legacy mutation changed memory")
+        try require(store.lastError != nil, "Read-only action silently succeeded")
         repo.failure = .beforeSave
         store.emptyTrash()
-        try require(try Data(contentsOf: repo.libraryURL) == before && store.trashItems == [expired, other], "Failed nonfunding purge damaged migration source")
+        try require(try Data(contentsOf: repo.libraryURL) == before && store.trashItems == archived + [other],
+            "Failed purge damaged migration source")
         store.emptyTrash()
         let final = try durable(repo)
-        try require(final.fundingRecords == [active] && final.trashItems == [expired], "Empty trash removed funding or kept other requested trash")
+        try require(final.fundingRecords == [active] && final.projects == [project] && final.trashItems == archived,
+            "Empty trash removed history or kept ordinary trash")
         store.purgeExpiredTrash(retentionDays: -90)
-        try require(try durable(repo).fundingRecords == [active] && durable(repo).trashItems == [expired], "Expiry removed protected funding")
+        try require(try durable(repo).trashItems == archived, "Expiry removed a protected record")
         let reloaded = PaperStore(repository: FaultingDiskRepository())
-        try require(reloaded.fundingRecords == [active] && reloaded.trashItems == [expired], "Restart changed original funding fields or trash")
-        var ambiguous = other; ambiguous.id = expired.id
+        try require(reloaded.fundingRecords == [active] && reloaded.projects == [project] && reloaded.trashItems == archived,
+            "Restart changed archived records")
+        var ambiguous = other
+        ambiguous.id = expired.id
+        ambiguous.deletedAt = date
         store.trashItems = [ambiguous, expired]
         try store.saveThrowing()
         let ambiguousBefore = try Data(contentsOf: repo.libraryURL)
         store.restoreTrashItem(id: expired.id); store.emptyTrash()
         store.permanentlyDeleteTrashItem(id: expired.id)
+        store.purgeExpiredTrash()
         try require(try Data(contentsOf: repo.libraryURL) == ambiguousBefore && store.trashItems == [ambiguous, expired], "Duplicate nonfunding wrapper removed protected funding by ID")
     }
 
@@ -371,7 +387,7 @@ struct ResearchTrashPersistenceRegression {
                   ProcessInfo.processInfo.environment["GAOQINIANSAN_INTEGRATION_TEST"] == "1", CommandLine.arguments.count == 2 else { throw Failure(description: "Unsafe fixture") }
             UserDefaults.standard.set("zh-Hans", forKey: "gqns.language")
             let name = CommandLine.arguments[1], parts = name.split(separator: ".").map(String.init)
-            if name == "funding.readonly" { try fundingReadOnly() }
+            if name == "legacy.readonly" { try legacyRecordsReadOnly() }
             else if parts[0] == "edge" { try edge(parts[1]) }
             else if parts[0] == "purge" { try purge(operation: parts[1], fault: parts[2]) }
             else {
