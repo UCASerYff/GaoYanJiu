@@ -23,7 +23,7 @@ SWIFT=(xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library -Onone -sdk 
 FIXTURE="$ROOT/Tests/ResearchOCRReturnInterop.swift"
 
 "${SWIFT[@]}" "$ROOT/Sources/GaoActionV1.swift" "$ROOT/Sources/ResearchExchangeClients.swift" \
-    "$ROOT/Sources/ResearchOCRReturns.swift" "$FIXTURE" -o "$WORK/research"
+    "$ROOT/Sources/ResearchOCRReturns.swift" "$FIXTURE" -o "$WORK/research-fixture"
 "${SWIFT[@]}" -D OCR_RETURN_PROVIDER_FIXTURE -framework ImageIO \
     "$PROVIDER/Sources/ScreenshotGaoActionModel.swift" "$PROVIDER/Sources/ScreenshotGaoActionTransport.swift" \
     "$PROVIDER/Sources/ScreenshotGaoActionState.swift" "$PROVIDER/Sources/ScreenshotGaoOCRStaging.swift" \
@@ -32,8 +32,8 @@ FIXTURE="$ROOT/Tests/ResearchOCRReturnInterop.swift"
     "$PROVIDER/Sources/ScreenshotMigrationActivity.swift" "$PROVIDER/Sources/ScreenshotMigrationActivityReader.swift" \
     "$PROVIDER/Sources/ScreenshotMigrationHistoryPolicy.swift" \
     "$PROVIDER/Sources/ScreenshotMigrationIO.swift" "$PROVIDER/Sources/ScreenshotMigrationValidation.swift" \
-    "$FIXTURE" -o "$WORK/provider"
+    "$FIXTURE" -o "$WORK/provider-fixture"
 
-REQUEST=$("$WORK/research" "$WORK" prepare)
-"$WORK/provider" "$WORK" publish "$REQUEST"
-"$WORK/research" "$WORK" receive "$REQUEST"
+REQUEST=$("$WORK/research-fixture" "$WORK" prepare)
+"$WORK/provider-fixture" "$WORK" publish "$REQUEST"
+"$WORK/research-fixture" "$WORK" receive "$REQUEST"

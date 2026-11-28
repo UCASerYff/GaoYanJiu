@@ -43,7 +43,9 @@ struct ResearchOCRReturnInterop {
         let args = Array(CommandLine.arguments.dropFirst())
         guard args.count >= 2 else { throw Failure(message: "Expected scratch directory and operation.") }
         let root = URL(fileURLWithPath: args[0], isDirectory: true)
-        try check(root.deletingLastPathComponent().resolvingSymlinksInPath().path == "/private/tmp"
+        let temporaryParent = URL(fileURLWithPath: "/private/tmp", isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        let scratchParent = root.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        try check(scratchParent.pathComponents == temporaryParent.pathComponents
                     && root.lastPathComponent.hasPrefix("gao-research-ocr-interop."),
                   "The bridge requires its isolated scratch directory.")
         #if OCR_RETURN_PROVIDER_FIXTURE

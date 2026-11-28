@@ -284,7 +284,7 @@ final class ResearchExchangeClient {
               manifest.targetBundleID == session.providerBundleID, manifest.action == session.action.rawValue,
               session.action == prepared.action,
               manifest.parameters == prepared.parameters,
-              session.packageURL == prepared.packageURL.absoluteString else { throw ResearchExchangeClientError.invalidSession }
+              Self.samePackageURL(session.packageURL, prepared.packageURL) else { throw ResearchExchangeClientError.invalidSession }
         guard session.providerBundleID == prepared.action.providerBundleID else {
             throw ResearchExchangeClientError.providerChanged
         }
@@ -319,7 +319,7 @@ final class ResearchExchangeClient {
         guard destination.isFileURL, destination.pathExtension.lowercased() == "gaoaction",
               !fileManager.fileExists(atPath: destination.path) else { throw ResearchExchangeClientError.invalidSelection }
         let session = try loadSession(prepared.requestID)
-        guard session.packageURL == prepared.packageURL.absoluteString else { throw ResearchExchangeClientError.invalidSession }
+        guard Self.samePackageURL(session.packageURL, prepared.packageURL) else { throw ResearchExchangeClientError.invalidSession }
         try fileManager.copyItem(at: prepared.packageURL, to: destination)
         try privateDirectory(destination)
         if let entries = fileManager.enumerator(at: destination, includingPropertiesForKeys: [.isDirectoryKey]) {
@@ -617,7 +617,7 @@ final class ResearchExchangeClient {
         guard session.action == .ocrFiles, UUID(uuidString: session.requestID) != nil else { return }
         let directory = exchangeRoot.appendingPathComponent("Outgoing", isDirectory: true)
             .appendingPathComponent(session.requestID + ".gaoaction", isDirectory: true)
-        guard session.packageURL == directory.absoluteString,
+        guard Self.samePackageURL(session.packageURL, directory),
               let request = try? loadManifest(directory), request.kind == "request", request.requestID == session.requestID,
               request.action == session.action.rawValue, request.targetBundleID == session.providerBundleID,
               request.sourceBundleID == researchBundleID, request.nonce == session.requestNonce,
@@ -635,13 +635,27 @@ final class ResearchExchangeClient {
         }
     }
 
+    // Foundation may spell these fixed macOS root aliases differently after a
+    // directory is created. Keep the rest of each URL exact; secure FD traversal
+    // continues to reject symlinks in user-controlled components.
+    private static func samePackageURL(_ stored: String, _ expected: URL) -> Bool {
+        func normalized(_ value: String) -> String {
+            let prefix = "file:///"
+            for alias in ["tmp", "var", "etc"] where value.hasPrefix(prefix + alias + "/") {
+                return prefix + "private/" + String(value.dropFirst(prefix.count))
+            }
+            return value
+        }
+        return normalized(stored) == normalized(expected.absoluteString)
+    }
+
     private func originalOCRRequest(_ session: ResearchExchangeSession, ticket: ResearchOCRReturnTicket,
                                     now: Date) throws -> GaoActionManifest {
         guard session.action == .ocrFiles, session.requestID == ticket.requestID, researchBundleID == ticket.sourceBundleID,
               session.providerBundleID == ticket.targetBundleID else { throw ResearchExchangeClientError.resultMismatch }
         let url = exchangeRoot.appendingPathComponent("Outgoing", isDirectory: true)
             .appendingPathComponent(session.requestID + ".gaoaction", isDirectory: true)
-        guard session.packageURL == url.absoluteString else { throw ResearchExchangeClientError.invalidSession }
+        guard Self.samePackageURL(session.packageURL, url) else { throw ResearchExchangeClientError.invalidSession }
         let raw = try GaoActionFileAccess.readPrivateData(at: url.appendingPathComponent("manifest.json"))
         let request = try GaoActionPackageValidator(expectedTargetBundleID: ticket.targetBundleID, now: now)
             .validateManifestData(raw)
@@ -800,7 +814,7 @@ final class ResearchExchangeClient {
         let session = result.session
         let outgoing = exchangeRoot.appendingPathComponent("Outgoing", isDirectory: true)
             .appendingPathComponent(session.requestID + ".gaoaction", isDirectory: true)
-        if session.packageURL == outgoing.absoluteString,
+        if Self.samePackageURL(session.packageURL, outgoing),
            let raw = try? GaoActionFileAccess.readPrivateData(at: outgoing.appendingPathComponent("manifest.json")),
            let request = try? JSONDecoder().decode(GaoActionManifest.self, from: raw),
            request.requestID == session.requestID, request.nonce == session.requestNonce,
