@@ -1,8 +1,12 @@
+import os
+import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
-from gaoyanjiu import widget
+from gaoyanjiu import cli, widget
 from gaoyanjiu.errors import AppError
 from gaoyanjiu.library import Library
 from gaoyanjiu.session import link_destination, url_for
@@ -53,6 +57,111 @@ def test_widget_retains_legacy_counts_and_rejects_invalid_details(tmp_path):
     assert read_snapshot(snapshot)["works"] == 4
     snapshot.write_text('{"schema": 1, "platform": "windows", "statisticsRevision": "invalid"}', encoding="utf-8")
     assert read_snapshot(snapshot) == {}
+
+
+def test_workbench_and_achievement_widget_share_category_and_authorship_counts(tmp_path):
+    library = Library(tmp_path).open()
+    library.create_empty()
+    store = ResearchStore(library)
+    store.update_settings("light", "en", 14)
+    store.save_work({"title": "Synthetic article", "type": "journalArticle", "authorPosition": "first"})
+    store.save_work({"title": "Synthetic book", "type": "book", "authorPosition": "first"})
+    store.save_work({"title": "Synthetic patent", "type": "patent"})
+    snapshot = read_snapshot(tmp_path / SNAPSHOT_NAME)
+    main = store.work_analytics()
+    assert main["categories"] == snapshot["categories"]
+    assert main["authorPositions"] == [row for row in snapshot["authors"] if row["count"]] == [
+        {"id": "first", "label": "First Author", "count": 2},
+        {"id": "unassigned", "label": "Unassigned", "count": 1},
+    ]
+    assert snapshot["categories"][-1] == {
+        "id": "patent-unspecified", "label": "Unspecified Patent", "count": 1,
+    }
+    assert store.work_analytics("book")["authorPositions"][0]["count"] == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses native Windows named events without creating windows")
+def test_repeated_widget_launches_reuse_the_same_profile_and_kind(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    alias = profile / ".." / "profile"
+    profile.mkdir()
+    owner = widget._WidgetOwner(profile)
+    try:
+        assert owner.select("works")
+        source = Path(widget.__file__).resolve().parents[1]
+        child = (
+            "import sys; from gaoyanjiu import cli, widget; "
+            "widget._show_widget = lambda *args: sys.exit('duplicate window route reached'); "
+            "sys.exit(cli.main(['--data-dir', sys.argv[1], '--widget', 'works'], desktop_entry=True))"
+        )
+        subprocess.run([sys.executable, "-c", child, str(alias)],
+                       env={**os.environ, "PYTHONPATH": str(source)},
+                       creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=10)
+        assert owner.take_activation()
+        assert not owner.take_activation()
+
+        monkeypatch.setenv("GAO_RESEARCH_DATA_DIR", str(alias))
+        monkeypatch.setattr(widget, "_show_widget", lambda *_: pytest.fail("Deep link created a duplicate"))
+        assert cli.main(["--data-dir", str(alias), "gaoyanjiu://achievement-widget"], desktop_entry=True) == 0
+        assert owner.take_activation()
+
+        monkeypatch.setattr(widget.subprocess, "Popen", lambda *_args, **_kwargs: pytest.fail("Settings spawned a duplicate"))
+        widget.launch_widget(alias, "works")
+
+        class Window:
+            def __init__(self):
+                self.actions = []
+
+            def after(self, _delay, callback):
+                self.poll = callback
+
+            def deiconify(self):
+                self.actions.append("restore")
+
+            def lift(self):
+                self.actions.append("lift")
+
+            def focus_force(self):
+                self.actions.append("focus")
+
+            def destroy(self):
+                self.actions.append("close")
+
+        window = Window()
+        widget._watch_quit(window, widget._quit_marker(profile), None, owner)
+        window.poll()
+        assert window.actions == ["restore", "lift", "focus"]
+        widget.launch_widget(alias, "works")
+        widget.signal_widget_shutdown(profile, "synthetic-session")
+        window.poll()
+        assert window.actions == ["restore", "lift", "focus", "close"]
+    finally:
+        owner.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses native Windows named events without creating windows")
+def test_widget_pages_can_coexist_and_tab_switch_releases_the_old_kind(tmp_path):
+    profile = tmp_path / "profile"
+    first = widget._WidgetOwner(profile)
+    second = widget._WidgetOwner(profile)
+    independent = widget._WidgetOwner(tmp_path / "other profile")
+    try:
+        assert first.select("submissions")
+        assert second.select("works")
+        assert independent.select("works")
+        assert not first.select("works")
+        assert second.take_activation() and not independent.take_activation()
+        assert not second.select("submissions")
+        assert first.take_activation()
+
+        second.close()
+        assert first.select("works")
+        assert second.select("submissions")
+        assert not second.take_activation()
+    finally:
+        first.close()
+        second.close()
+        independent.close()
 
 
 def test_widget_quit_signals_an_existing_profile_and_allows_reopen(tmp_path, monkeypatch):

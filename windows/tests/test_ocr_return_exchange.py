@@ -129,7 +129,7 @@ class OcrReturnExchangeTest(unittest.TestCase):
         self.assertEqual(self.exchange.ocr_returns_state()["pending"], [])
         self.assertEqual(self.store._document_path(row).read_bytes(), b"synthetic source")
 
-    def test_manual_result_retains_existing_expiry_behavior(self):
+    def test_admitted_manual_result_survives_transport_expiry(self):
         request = self.prepare(auto_return=False)
         manifest, payload = self.result(request)
         manifest["provenance"].pop("requestManifestSHA256")
@@ -140,11 +140,66 @@ class OcrReturnExchangeTest(unittest.TestCase):
         self.exchange = ResearchExchange(self.store, ocr_returns=self.returns)
         self.assertEqual([row["id"] for row in self.exchange.ocr_returns_state()["pending"]], [summary["id"]])
         self.now += timedelta(seconds=121)
-        self.assertEqual(self.exchange.review(summary["id"])["status"], "expired")
-        self.assertEqual(self.exchange.ocr_returns_state()["pending"], [])
+        self.assertEqual(self.exchange.review(summary["id"])["status"], "pending")
+        self.assertEqual([row["id"] for row in self.exchange.ocr_returns_state()["pending"]], [summary["id"]])
         with self.assertRaises(AppError) as expired:
-            self.exchange.apply(summary["id"], True, accept_partial=True)
+            self.exchange.receive(self.root / (summary["id"] + ".gaoaction"))
         self.assertEqual(expired.exception.code, "expired")
+        self.assertEqual(self.exchange.apply(summary["id"], True, accept_partial=True)["imported"], 1)
+
+    def test_exact_delivery_and_fresh_rewrap_share_a_copy_until_durable_commit(self):
+        request = self.prepare()
+        manifest, payload = self.result(request)
+        first = self.exchange.receive(self.publish(request, manifest, payload, automatic=False))
+        provider_copy = self.publish(request, manifest, payload)
+        self.assertTrue(self.exchange.receive_ocr_return(request["requestID"])["autoReturned"])
+        renewed = {**envelope("result", OCR, PROVIDER, BUNDLE_ID, self.now, manifest["parameters"]),
+                   **{key: manifest[key] for key in ("inReplyTo", "status", "provenance")}}
+        second = self.exchange.receive(self.publish(request, renewed, payload, automatic=False))
+        first_root = self.exchange.root / "Incoming" / first["id"] / "payload"
+        second_root = self.exchange.root / "Incoming" / second["id"] / "payload"
+        self.assertTrue((first_root / "0").is_file())
+        self.assertFalse(second_root.exists())
+
+        with patch.object(self.store.library, "save", side_effect=OSError("fixture interrupted commit")):
+            with self.assertRaises(OSError):
+                self.exchange.apply(first["id"], True, accept_partial=True)
+        self.now += timedelta(seconds=121)
+        self.exchange = ResearchExchange(self.store, ocr_returns=self.returns)
+        self.assertEqual(self.exchange.review(first["id"])["status"], "interrupted")
+        self.assertEqual(self.exchange.review(second["id"])["status"], "pending")
+        self.assertTrue((first_root / "0").is_file())
+        self.exchange.overview()
+        sent = Path(request["path"])
+        self.assertTrue((sent / "manifest.json").exists())
+        self.assertEqual(list((sent / "payload").glob("*")), [])
+        self.assertFalse((provider_copy.parent / "request.json").exists())
+        self.assertTrue(provider_copy.exists())
+
+        self.assertEqual(self.exchange.apply(first["id"], True, accept_partial=True)["imported"], 1)
+        self.assertFalse((first_root / "0").exists())
+        self.assertTrue(self.exchange.apply(second["id"], True, accept_partial=True)["duplicate"])
+        third = {**envelope("result", OCR, PROVIDER, BUNDLE_ID, self.now, manifest["parameters"]),
+                 **{key: manifest[key] for key in ("inReplyTo", "status", "provenance")}}
+        last = self.exchange.receive(self.publish(request, third, payload, automatic=False))
+        self.assertFalse((self.exchange.root / "Incoming" / last["id"] / "payload").exists())
+        self.assertTrue(self.exchange.apply(last["id"], True, accept_partial=True)["duplicate"])
+        self.assertEqual(len(self.store.documents_in(self.folder)), 2)
+        self.assertEqual(self.store._document_path(self.original).read_bytes(), b"synthetic source")
+
+    def test_expiry_cleanup_leaves_replaced_and_non_ocr_files(self):
+        request = self.prepare(auto_return=False)
+        docs = self.exchange.prepare(CHOOSE, folder_id=self.folder, launch=False)
+        package = Path(request["path"])
+        [payload] = (package / "payload").iterdir()
+        payload.write_bytes(b"replaced content")
+        unrelated = payload.parent / "other.txt"
+        unrelated.write_bytes(b"unrelated")
+        self.now += timedelta(seconds=121)
+        self.exchange.overview()
+        self.assertEqual(payload.read_bytes(), b"replaced content")
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")
+        self.assertTrue((Path(docs["path"]) / "manifest.json").exists())
 
     def test_shared_ticket_alone_cannot_opt_in_a_manual_request(self):
         request = self.prepare(auto_return=False)

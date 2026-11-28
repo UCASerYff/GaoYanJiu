@@ -1,16 +1,16 @@
-# 搞研究 Windows V4.15
+# 搞研究 Windows V4.16
 
-适用于 Windows 10 和 11 x64。Windows 构建号为 7，命令行报告 4.15+7。安装包由 Windows Installer 管理，包含界面和命令行程序。
+适用于 Windows 10 和 11 x64。Windows 构建号为 8，命令行报告 4.16+8。安装包由 Windows Installer 管理，包含界面和命令行程序。
 
 ## 安装与资料
 
-1. 从发布页下载 `GaoYanJiu-Windows-4.15-build7-x64.msi` 及同名 `.sha256` 文件。
+1. 从发布页下载 `GaoYanJiu-Windows-4.16-build8-x64.msi` 及同名 `.sha256` 文件。
 2. 在 PowerShell 中计算 SHA-256，与校验文件中的值比较。安装包没有 Authenticode 签名。
 3. 退出旧版搞研究，在当前 Windows 用户下双击 MSI，完成后从开始菜单打开「搞研究」。默认安装目录为 `%LOCALAPPDATA%\GaoYanJiu\`。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\GaoYanJiu-Windows-4.15-build7-x64.msi
-Get-Content .\GaoYanJiu-Windows-4.15-build7-x64.msi.sha256
+Get-FileHash -Algorithm SHA256 .\GaoYanJiu-Windows-4.16-build8-x64.msi
+Get-Content .\GaoYanJiu-Windows-4.16-build8-x64.msi.sha256
 ```
 
 旧版 Windows 资料继续使用 `%APPDATA%\GaoSeries\Research\AcademicAchievementManager\`。首次使用时需确认创建资料库。若资料确实存在但缺失、损坏或版本不受支持，界面会报告原因并保护原文件。卸载 MSI 保留资料。旧便携版的程序文件可以在验证新版本后自行移除。
@@ -52,6 +52,12 @@ Get-Content .\GaoYanJiu-Windows-4.15-build7-x64.msi.sha256
 - 已安装的同伴应用可通过能力查询及交接启动参数接入。若同伴不可用或其版本不提供相应启动入口，应用会保留端到端交接包供手动打开。Windows 版同时识别旧 Windows 搞文件的历史收件方标识；新交接使用 `com.academic-achievement.manager`。
 - 搞文件 V1.11+2 安装版支持自动打开搞研究签发的回执。来自搞研究的选件和编辑请求需要搞文件提供带审核的 GaoAction 启动入口。
 
+## V4.16 更新
+
+- 回收站只读保留历史项目和资金记录，日常回收项仍采用 30 天保留期。
+- 同一资料目录重复打开同类小组件时唤起已有窗口。成果类别和署名统计与 macOS 对齐。
+- OCR 等价结果复用交接文件，已接收的待审结果可在传输有效期过后继续审核。投稿门户切换页面后会放弃迟到的旧提取结果。
+
 ## V4.15 更新
 
 Windows Build 7 为任务栏、开始菜单和通知区域提供同源多分辨率圆角图标。托盘按任务栏所在显示器的 DPI 选择图标，工作台窗口沿用现有开始菜单快捷方式的应用标识。投稿门户可随窗口所在显示器更新大小图标。
@@ -75,7 +81,7 @@ Windows Build 7 为任务栏、开始菜单和通知区域提供同源多分辨�
 
 ```powershell
 pwsh -File .\windows\build.ps1 -Python C:\path\to\venv\Scripts\python.exe
-python .\windows\tests\smoke_install.py .\windows\dist\GaoYanJiu-Windows-4.15-build7-x64.msi
+python .\windows\tests\smoke_install.py .\windows\dist\GaoYanJiu-Windows-4.16-build8-x64.msi
 node .\windows\tests\smoke_browser.mjs "C:\Program Files\Google\Chrome\Application\chrome.exe" C:\path\to\venv\Scripts\python.exe
 ```
 

@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import threading
@@ -10,9 +11,9 @@ import pytest
 
 from gaoyanjiu.errors import AppError
 from gaoyanjiu.library import Library
-from gaoyanjiu.portal import PortalBrowser, _approved_capture, _origin, _profile_directory
+from gaoyanjiu.portal import PortalBrowser, _Session, _approved_capture, _origin, _profile_directory
 from gaoyanjiu.store import ResearchStore
-from gaoyanjiu.web import asset_dir, make_server
+from gaoyanjiu.web import Api, asset_dir, make_server
 
 
 def test_webview2_preview_requires_exact_site_and_strips_query():
@@ -37,6 +38,42 @@ def test_webview2_profile_isolated_by_portal_and_origin(tmp_path):
     assert len({one, two, edited}) == 3
     assert one.parent == tmp_path / "PortalProfiles"
     assert _profile_directory(tmp_path, "../unexpected", _origin("https://editor.example")) == one
+
+
+def test_portal_deletion_discards_late_helper_result_and_open_review(tmp_path):
+    library = Library(tmp_path / "synthetic").open()
+    library.create_empty()
+    store = ResearchStore(library)
+    api = Api(store)
+    url = "https://editor.example/manuscripts"
+    portal = {"name": "Synthetic journal", "url": url}
+    portal_id = store.save_portal(portal)
+    capture = {"url": url, "papers": [{"id": "DEMO-LATE", "title": "Synthetic article", "status": "Under review"}]}
+
+    class FinishedHelper:
+        returncode = 0
+
+        def __init__(self):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(json.dumps({"state": "captured", "capture": capture}).encode() + b"\n")
+
+        def wait(self, timeout):
+            return self.returncode
+
+    process = FinishedHelper()
+    browser = api.portal_browser
+    session = _Session("stale-session", portal_id, _origin(url), process, time.monotonic(), "ready")
+    browser._session = session
+    browser._owned[process] = portal_id
+    assert api.call("POST", "/api/portals/delete", {}, {"id": portal_id})[0] == 200
+    browser._receive(session)
+    assert session.capture is None and process.stdin.closed and process.stdout.closed
+    assert api.call("GET", "/api/portals/browser", {"sessionId": session.id}, None)[0] == 404
+
+    replacement_id = store.save_portal(portal)
+    assert replacement_id != portal_id
+    assert api.call("POST", "/api/portals/capture", {}, {"id": portal_id, "capture": capture})[0] == 404
+    assert store.list_papers() == []
 
 
 class _Publisher(BaseHTTPRequestHandler):

@@ -178,9 +178,7 @@ class Api:
         if path == "/api/attachments/trash" and method == "POST":
             return 200, {"id": store.trash_attachment(body["kind"], body["ownerID"], body["attachmentID"])}
         if path == "/api/trash" and method == "GET":
-            items = list((store.library.data or {}).get("trashItems") or [])
-            items.sort(key=lambda item: str(item.get("deletedAt") or ""), reverse=True)
-            return 200, {"items": items}
+            return 200, {"items": store.trash_view()}
         if path == "/api/trash/restore" and method == "POST":
             store.restore(body["id"])
             return 200, {"ok": True}
@@ -261,8 +259,6 @@ class Api:
                 target = store.file_for_download(body["kind"], body["ownerID"], body["name"])
                 subprocess.Popen(["explorer.exe", f"/select,{target}"], close_fds=True)
             return 200, {"ok": True}
-        if path == "/api/history" and method == "GET":
-            return 200, store.history()
         if path == "/api/settings" and method == "GET":
             return 200, {
                 "settings": store.settings,

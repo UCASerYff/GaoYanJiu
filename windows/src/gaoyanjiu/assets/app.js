@@ -380,21 +380,28 @@ async function openTrash() {
   const {items} = await api("/api/trash");
   const rows = el("div", "list");
   const labels = {
-    paper: tr("在投论文", "Submission"), existingWork: tr("成果", "Work"), certificate: tr("证书", "Certificate"),
-    documentFolder: tr("文件夹", "Folder"), managedDocument: tr("文件", "File"), workAttachment: tr("成果附件", "Work attachment"),
+    submission: tr("在投论文", "Submission"), work: tr("成果", "Work"), certificate: tr("证书", "Certificate"),
+    documentFolder: tr("文件夹", "Folder"), document: tr("文件", "File"), workAttachment: tr("成果附件", "Work attachment"),
     certificateAttachment: tr("证书附件", "Certificate attachment"), project: tr("历史项目", "Historical project"),
-    fundingRecord: tr("历史资金记录", "Historical funding record"),
+    funding: tr("历史资金记录", "Historical funding record"),
   };
+  Object.assign(labels, {paper: labels.submission, existingWork: labels.work, managedDocument: labels.document, fundingRecord: labels.funding});
   for (const item of items) {
-    rows.append(el("article", "line-item", el("div", "grow", el("strong", "", item.title || labels[item.kind] || tr("记录", "Record")),
-      el("small", "muted block", [labels[item.kind], formatDate(item.deletedAt, true)].filter(Boolean).join(" · "))),
-    button(tr("恢复", "Restore"), async () => { await post("/api/trash/restore", {id: item.id}); await openTrash(); await refresh(); }),
-    button(tr("彻底删除", "Delete permanently"), () => modal(tr("永久删除此记录？", "Permanently delete this record?"),
-      [el("p", "", item.title || tr("这项操作无法撤销。", "This action cannot be undone."))], {size: "compact", actions: [button(tr("彻底删除", "Delete permanently"), async () => {
-        await post("/api/trash/delete", {id: item.id}); await openTrash(); await refresh();
-      }, {style: "danger"})]}), {style: "danger"})));
+    const summary = el("div", "grow", el("strong", "", item.title || labels[item.kind] || tr("记录", "Record")),
+      el("small", "muted block", [labels[item.kind], formatDate(item.deletedAt, true)].filter(Boolean).join(" · ")));
+    const actions = item.readOnly ? [el("small", "muted", tr("只读保留", "Read-only"))] : [
+      button(tr("恢复", "Restore"), async () => { await post("/api/trash/restore", {id: item.id}); await openTrash(); await refresh(); }),
+      button(tr("彻底删除", "Delete permanently"), () => modal(tr("永久删除此记录？", "Permanently delete this record?"),
+        [el("p", "", item.title || tr("这项操作无法撤销。", "This action cannot be undone."))], {size: "compact", actions: [
+          button(tr("彻底删除", "Delete permanently"), async () => {
+            await post("/api/trash/delete", {id: item.id}); await openTrash(); await refresh();
+          }, {style: "danger"}),
+        ]}), {style: "danger"}),
+    ];
+    rows.append(el("article", "line-item", summary, ...actions));
   }
-  modal(tr("回收站", "Trash"), [el("p", "muted", tr("已删除的记录和附件保留 30 天。", "Deleted records and attachments are kept for 30 days.")),
+  modal(tr("回收站", "Trash"), [el("p", "muted", tr("日常删除的记录和附件保留 30 天。历史项目和资金记录只读保留。",
+    "Recently deleted records and attachments are kept for 30 days. Historical projects and funding records are read-only.")),
     items.length ? rows : emptyState("trash", tr("回收站为空", "Trash is empty"))]);
 }
 async function openSettings() {

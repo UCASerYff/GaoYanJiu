@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import re
 import stat
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from gaoyanjiu import BUNDLE_ID
 from gaoyanjiu.errors import AppError
+from gaoyanjiu.fsutil import sha256_bytes
 from gaoyanjiu.gaoaction import (
     MAX_MANIFEST_BYTES, TTL_SECONDS, decode_json, encode_json, identifier, payload_parts, read_bytes,
     validate_manifest,
@@ -89,6 +91,58 @@ def _pin_directory(path: Path, stack: ExitStack, *, create=False, allow_children
             raise
         path.mkdir(exist_ok=True)
         stack.enter_context(_pin(path, directory=True, allow_children=allow_children))
+
+
+def retire_owned_payload(root: Path, relative: tuple[str, ...], count: int, digest: str) -> None:
+    """Remove one positively identified transport copy, with pinned ancestry."""
+    path = root.joinpath(*relative)
+    with ExitStack() as stack:
+        try:
+            for parent in reversed(path.parents):
+                _pin_directory(parent, stack, allow_children=True)
+        except FileNotFoundError:
+            return
+        if os.name == "nt":
+            _retire_windows_file(path, count, digest)
+        elif sha256_bytes(read_bytes(path, count, count)) == digest:
+            path.unlink()
+
+
+def _retire_windows_file(path: Path, count: int, digest: str) -> None:
+    from ctypes import wintypes as w
+
+    create, information, close, info_type = _file_api()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    read = kernel.ReadFile
+    read.argtypes = (w.HANDLE, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD), w.LPVOID)
+    read.restype = w.BOOL
+    disposition = kernel.SetFileInformationByHandle
+    disposition.argtypes = (w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD)
+    disposition.restype = w.BOOL
+    # Deletion follows this exact handle. Holding it also fences concurrent writes and renames.
+    handle = create(str(path), 0x80010000, 0x01, None, 3, 0x00200000, None)
+    if handle in {None, ctypes.c_void_p(-1).value}:
+        return
+    try:
+        info = info_type()
+        if (not information(handle, ctypes.byref(info)) or info.attributes & (0x400 | 0x10)
+                or info.links != 1 or (info.size_high << 32 | info.size_low) != count):
+            return
+        hasher = hashlib.sha256()
+        buffer = ctypes.create_string_buffer(1024 * 1024)
+        transferred = w.DWORD()
+        remaining = count
+        while remaining:
+            if (not read(handle, buffer, min(remaining, len(buffer)), ctypes.byref(transferred), None)
+                    or transferred.value == 0):
+                return
+            remaining -= transferred.value
+            hasher.update(buffer[:transferred.value])
+        if hasher.hexdigest() == digest:
+            delete = w.BOOL(True)
+            disposition(handle, 4, ctypes.byref(delete), ctypes.sizeof(delete))
+    finally:
+        close(handle)
 
 
 def _ticket(request_id: str, digest: str, expires_at: str) -> dict:
@@ -182,6 +236,19 @@ class OcrReturns:
                 return ticket if _current(ticket, now) else None
         except FileNotFoundError:
             return None
+
+    def retire_expired_ticket(self, request_id: str, manifest_digest: str, expires_at: str, now: datetime) -> None:
+        if now < parse_iso(expires_at):
+            return
+        expected = _ticket(request_id, manifest_digest, expires_at)
+        with ExitStack() as stack:
+            try:
+                directory = self._session(request_id, stack)
+            except FileNotFoundError:
+                return
+            raw = read_bytes(directory / "request.json", TICKET_LIMIT)
+            if decode_json(raw) == expected:
+                retire_owned_payload(directory, ("request.json",), len(raw), sha256_bytes(raw))
 
     @contextmanager
     def open_result(self, request_id: str, now: datetime):

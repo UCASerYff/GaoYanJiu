@@ -217,6 +217,7 @@ namespace GaoYanJiu.Portal
         private bool captured;
         private bool hasFatalError;
         private int navigationGeneration;
+        private ulong? activeNavigationId;
         private bool probeAuthRequested;
 
         private WebView2 browser { get { return chrome.Browser; } }
@@ -389,8 +390,11 @@ namespace GaoYanJiu.Portal
                 browser.CoreWebView2.NavigationCompleted += MainNavigationCompleted;
                 browser.CoreWebView2.SourceChanged += delegate
                 {
+                    // Fragment and SPA navigations can change the URL without NavigationStarting.
+                    ++navigationGeneration;
                     chrome.SetAddress(browser.CoreWebView2.Source);
                     UpdateButtons();
+                    if (loaded && extracting) ShowLoadedStatus();
                 };
                 browser.CoreWebView2.HistoryChanged += delegate { UpdateButtons(); };
                 chrome.Go.Enabled = true;
@@ -620,6 +624,7 @@ namespace GaoYanJiu.Portal
         private void MainNavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs args)
         {
             if (args.Cancel) return;
+            activeNavigationId = args.NavigationId;
             ++navigationGeneration;
             loaded = false;
             UpdateButtons();
@@ -628,6 +633,7 @@ namespace GaoYanJiu.Portal
 
         private void MainNavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs args)
         {
+            if (activeNavigationId != args.NavigationId) return;
             loaded = args.IsSuccess;
             UpdateButtons();
             if (!loaded)
@@ -636,6 +642,11 @@ namespace GaoYanJiu.Portal
                 Send("ready", "navigation-failed", null);
                 return;
             }
+            ShowLoadedStatus();
+        }
+
+        private void ShowLoadedStatus()
+        {
             if (SameOrigin(browser.Source))
             {
                 SetStatus(Translate("打开稿件列表或详情后，即可提取并审核。", "Open a submission list or article page, then extract for review."), PortalStatus.Ready);
@@ -679,6 +690,7 @@ namespace GaoYanJiu.Portal
         {
             if (!loaded || extracting || !SameOrigin(browser.Source)) return;
             int generation = navigationGeneration;
+            string sourceUrl = browser.Source.AbsoluteUri;
             extracting = true;
             UpdateButtons();
             SetStatus(Translate("正在提取当前页面的稿件…", "Extracting submissions from this page…"), PortalStatus.Busy);
@@ -688,13 +700,13 @@ namespace GaoYanJiu.Portal
                 var frameTree = (Dictionary<string, object>)frames["frameTree"];
                 var frame = (Dictionary<string, object>)frameTree["frame"];
                 var frameUri = new Uri((string)frame["url"]);
-                if (generation != navigationGeneration || !SameOrigin(frameUri)) return;
+                if (!IsCurrentExtraction(generation, sourceUrl) || !SameOrigin(frameUri)) return;
                 var world = await DevTools("Page.createIsolatedWorld", new
                 {
                     frameId = (string)frame["id"],
                     worldName = "GaoYanJiuPortalExtractor"
                 });
-                if (generation != navigationGeneration || !SameOrigin(browser.Source)) return;
+                if (!IsCurrentExtraction(generation, sourceUrl)) return;
                 string script = File.ReadAllText(config.extractorPath, Encoding.UTF8);
                 string source = Program.Json.Serialize(new { name = config.name, kind = config.kind });
                 string expression = "(async()=>{\n" + script + "\n"
@@ -705,7 +717,7 @@ namespace GaoYanJiu.Portal
                 {
                     expression = expression, contextId = world["executionContextId"], awaitPromise = true, returnByValue = true
                 });
-                if (generation != navigationGeneration || !SameOrigin(browser.Source)) return;
+                if (!IsCurrentExtraction(generation, sourceUrl)) return;
                 Dictionary<string, object> reply = (Dictionary<string, object>)evaluated["result"];
                 Dictionary<string, object> result = reply.ContainsKey("value") ? reply["value"] as Dictionary<string, object> : null;
                 if (evaluated.ContainsKey("exceptionDetails") || result == null || !result.ContainsKey("url"))
@@ -728,7 +740,7 @@ namespace GaoYanJiu.Portal
             catch (ObjectDisposedException) { }
             catch (Exception)
             {
-                if (!IsDisposed)
+                if (IsCurrentExtraction(generation, sourceUrl))
                 {
                     SetStatus(Translate("提取失败。请在页面加载完成后重试。", "Extraction failed. Try again after the page finishes loading."), PortalStatus.Warning);
                     Send("ready", "extract-failed", null);
@@ -740,6 +752,12 @@ namespace GaoYanJiu.Portal
                 extracting = false;
                 if (!IsDisposed) UpdateButtons();
             }
+        }
+
+        private bool IsCurrentExtraction(int generation, string sourceUrl)
+        {
+            return !IsDisposed && loaded && generation == navigationGeneration && SameOrigin(browser.Source)
+                && string.Equals(sourceUrl, browser.Source.AbsoluteUri, StringComparison.Ordinal);
         }
 
         private void SetStatus(string text, PortalStatus mood) { if (!IsDisposed) chrome.SetStatus(text, mood); }

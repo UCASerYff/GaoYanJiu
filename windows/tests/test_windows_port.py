@@ -20,7 +20,8 @@ from gaoyanjiu.metrics import parse_crossref, parse_easyscholar, summary_items
 from gaoyanjiu.navigation import resolve_navigation, route_widget_target
 from gaoyanjiu.status import is_terminal
 from gaoyanjiu.store import ResearchStore, inspect_summary
-from gaoyanjiu.web import make_server, parse_multipart
+from gaoyanjiu.timeutil import format_iso
+from gaoyanjiu.web import Api, make_server, parse_multipart
 
 NOW = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
 
@@ -279,7 +280,7 @@ def test_documents_search_trash_and_secrets(tmp_path: Path):
     assert research.portal_has_password(research.library.data["portals"][0]["id"])
 
 
-def test_trash_retention_conflict_and_history_readonly(tmp_path: Path):
+def test_trash_retention_and_restore_conflict(tmp_path: Path):
     current = {"now": NOW}
     research = store(tmp_path, clock=lambda: current["now"])
     key = research.save_paper(None, "将删除", "", "", "已投稿", "2026-11-01", "", "")
@@ -298,7 +299,42 @@ def test_trash_retention_conflict_and_history_readonly(tmp_path: Path):
     with pytest.raises(AppError) as raised:
         research.restore(kept_trash)
     assert raised.value.code == "conflict"
-    assert research.history()["projects"] == []
+
+
+def test_legacy_trash_survives_all_mutation_paths(tmp_path: Path):
+    research = store(tmp_path)
+    active_project = {"id": "active-project", "sortOrder": 19}
+    active_funding = {"id": "active-funding", "receivingAccount": "synthetic-private"}
+    expired_at = format_iso(NOW - timedelta(days=31))
+    archived = [
+        {"id": "legacy-project", "kind": "project", "title": "Project", "deletedAt": expired_at},
+        {"id": "legacy-funding", "kind": "funding", "funding": active_funding, "deletedAt": expired_at},
+        {"id": "wrapped", "kind": "submission", "project": {}, "deletedAt": expired_at},
+        {"id": "wrapped", "kind": "submission", "deletedAt": expired_at},
+        {"id": "wrapped-funding", "kind": "submission", "funding": {}, "deletedAt": expired_at},
+    ]
+    ordinary = {"id": "ordinary", "kind": "submission", "deletedAt": expired_at}
+    research.library.data.update(projects=[active_project], fundingRecords=[active_funding], trashItems=[*archived, ordinary])
+    research.library.save()
+    api = Api(research)
+
+    status, response = api.call("GET", "/api/trash", {}, None)
+    assert status == 200 and len(response["items"]) == 6
+    assert all(row["readOnly"] == (row["id"] != "ordinary") for row in response["items"])
+    assert "synthetic-private" not in json.dumps(response)
+    assert api.call("GET", "/api/history", {}, None)[0] == 404
+    before = research.library.path.read_bytes()
+    for trash_id in {row["id"] for row in archived}:
+        for path in ("/api/trash/restore", "/api/trash/delete"):
+            status, response = api.call("POST", path, {}, {"id": trash_id})
+            assert status == 409 and response["error"] == "archived_read_only"
+    assert research.library.path.read_bytes() == before
+
+    assert research.purge_expired() == 1
+    saved = Library(tmp_path).open().data
+    assert saved["trashItems"] == archived
+    assert saved["projects"] == [active_project]
+    assert saved["fundingRecords"] == [active_funding]
 
 
 def _package(root: Path, now: datetime, payload: bytes, name: str = "note.txt", **overrides) -> Path:

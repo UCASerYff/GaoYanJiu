@@ -29,19 +29,19 @@ WORK_TYPE_LABELS = {
         "patent-unspecified": "未细分专利",
     },
     "en": {
-        "journalArticle": "Journal article",
-        "conferencePaper": "Conference paper",
+        "journalArticle": "Journal Article",
+        "conferencePaper": "Conference Paper",
         "graduationThesis": "Thesis",
         "book": "Book",
-        "bookChapter": "Book chapter",
+        "bookChapter": "Book Chapter",
         "patent": "Patent",
         "dataset": "Dataset",
         "software": "Software",
         "other": "Other",
-        "patent-invention": "Invention patent",
-        "patent-utilityModel": "Utility model",
-        "patent-design": "Design patent",
-        "patent-unspecified": "Unspecified patent",
+        "patent-invention": "Invention Patent",
+        "patent-utilityModel": "Utility Model",
+        "patent-design": "Design Patent",
+        "patent-unspecified": "Unspecified Patent",
     },
 }
 
@@ -58,13 +58,13 @@ AUTHOR_LABELS = {
         "beyondFifth": "五作+",
     },
     "en": {
-        "first": "First author",
-        "corresponding": "Corresponding author",
-        "second": "Second author",
-        "third": "Third author",
-        "fourth": "Fourth author",
-        "fifth": "Fifth author",
-        "beyondFifth": "Beyond fifth",
+        "first": "First Author",
+        "corresponding": "Corresponding Author",
+        "second": "Second Author",
+        "third": "Third Author",
+        "fourth": "Fourth Author",
+        "fifth": "Fifth Author",
+        "beyondFifth": "Beyond Fifth",
     },
 }
 
@@ -126,18 +126,18 @@ def stack_cards(width: float) -> bool:
     return width < 860
 
 
-def author_positions(works: list[dict], language: str = "zh-Hans") -> list[dict]:
+def author_positions(works: list[dict], language: str = "zh-Hans", *, include_empty: bool = False) -> list[dict]:
     rows = []
-    articles = [work for work in works if work.get("type") == "journalArticle"]
+    assignments = [work.get("authorPosition") for work in works]
     for position in AUTHOR_POSITIONS:
-        count = sum(1 for work in articles if work.get("authorPosition") == position)
-        if count:
+        count = assignments.count(position)
+        if count or include_empty:
             rows.append(
                 {"id": position, "label": label(AUTHOR_LABELS, language, position), "count": count}
             )
-    missing = sum(1 for work in articles if not work.get("authorPosition"))
+    missing = sum(position not in AUTHOR_POSITIONS for position in assignments)
     if missing:
-        rows.append({"id": "unspecified", "label": "未署名位置" if language != "en" else "Unspecified", "count": missing})
+        rows.append({"id": "unassigned", "label": "未填写" if language != "en" else "Unassigned", "count": missing})
     return rows
 
 

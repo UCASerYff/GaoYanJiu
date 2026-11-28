@@ -11,7 +11,7 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
-from gaoyanjiu.analytics import AUTHOR_LABELS, AUTHOR_POSITIONS, label, work_categories
+from gaoyanjiu.analytics import author_positions, work_categories
 from gaoyanjiu.errors import AppError
 from gaoyanjiu.fsutil import read_regular_bytes, sha256_bytes
 from gaoyanjiu.status import is_terminal
@@ -49,15 +49,7 @@ def read_snapshot(path: Path) -> dict:
 def statistics_projection(data: dict, language: str) -> dict:
     works = data.get("existingWorks") or []
     categories = work_categories(works, language)
-    authors = [
-        {"id": position, "label": label(AUTHOR_LABELS, language, position),
-         "count": sum(work.get("authorPosition") == position for work in works)}
-        for position in AUTHOR_POSITIONS
-    ]
-    unassigned = sum(not work.get("authorPosition") for work in works)
-    if unassigned:
-        authors.append({"id": "unassigned", "label": "Unassigned" if language == "en" else "未填写",
-                        "count": unassigned})
+    authors = author_positions(works, language, include_empty=True)
     papers = [
         {"id": str(paper.get("id") or paper.get("key") or ""), "title": str(paper.get("title") or ""),
          "since": str(paper.get("statusSince") or ""),
@@ -120,6 +112,68 @@ def _profile_key(marker: Path) -> str:
     return sha256_bytes(os.fsencode(os.path.normcase(marker.parent)))
 
 
+class _WidgetOwner:
+    """A per-profile, per-page activation event held by the live widget."""
+
+    def __init__(self, data_dir: Path):
+        import ctypes
+        from ctypes import wintypes
+
+        from gaoyanjiu.win_icons import bind
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._create = bind(kernel, "CreateEventW", wintypes.HANDLE, wintypes.LPVOID,
+                            wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        self._open = bind(kernel, "OpenEventW", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        self._signal = bind(kernel, "SetEvent", wintypes.BOOL, wintypes.HANDLE)
+        self._wait = bind(kernel, "WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+        self._close = bind(kernel, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+        self._ctypes = ctypes
+        self._prefix = "Local\\GaoYanJiu.Widget.v1." + _profile_key(_quit_marker(data_dir))
+        self._handle = None
+        self._page = None
+
+    def _name(self, page: str) -> str:
+        return f"{self._prefix}.{page}"
+
+    def activate(self, page: str) -> bool:
+        handle = self._open(0x0002, False, self._name(page))  # EVENT_MODIFY_STATE
+        if not handle:
+            return False
+        try:
+            return bool(self._signal(handle))
+        finally:
+            self._close(handle)
+
+    def select(self, page: str) -> bool:
+        if self._page == page:
+            return True
+        self._ctypes.set_last_error(0)
+        handle = self._create(None, False, False, self._name(page))
+        status = self._ctypes.get_last_error()
+        if not handle:
+            raise self._ctypes.WinError(status)
+        if status == 183:  # ERROR_ALREADY_EXISTS
+            try:
+                self._signal(handle)
+            finally:
+                self._close(handle)
+            return False
+        self.close()
+        self._handle = handle
+        self._page = page
+        return True
+
+    def take_activation(self) -> bool:
+        return bool(self._handle and self._wait(self._handle, 0) == 0)
+
+    def close(self) -> None:
+        if self._handle:
+            self._close(self._handle)
+            self._handle = None
+            self._page = None
+
+
 def _quit_generation(marker: Path) -> str | None:
     try:
         value = read_regular_bytes(marker, 64).decode("ascii")
@@ -166,12 +220,16 @@ def _quit_changed(marker: Path, baseline: str | None) -> bool:
     return generation is not None and generation != baseline
 
 
-def _watch_quit(window, marker: Path, baseline: str | None) -> None:
+def _watch_quit(window, marker: Path, baseline: str | None, owner: _WidgetOwner | None = None) -> None:
     def poll() -> None:
         if _quit_changed(marker, baseline):
             window.destroy()
-        else:
-            window.after(_WIDGET_QUIT_POLL_MS, poll)
+            return
+        if owner is not None and owner.take_activation():
+            window.deiconify()
+            window.lift()
+            window.focus_force()
+        window.after(_WIDGET_QUIT_POLL_MS, poll)
 
     window.after(0, poll)
 
@@ -191,15 +249,30 @@ def launch_widget(data_dir: Path, page: str) -> None:
     if page not in PAGES:
         raise AppError("invalid_field")
     marker = _quit_marker(data_dir)
+    if sys.platform == "win32" and _WidgetOwner(marker.parent).activate(page):
+        return
     baseline = _quit_generation(marker) or "-"
     _launch(marker.parent, "--widget", page, quit_baseline=f"{_profile_key(marker)}:{baseline}")
 
 
 def show_widget(data_dir: Path, initial_page: str, *, inspect: bool = False) -> dict | None:
+    if initial_page not in PAGES:
+        raise AppError("invalid_field")
     registration = _quit_registration(data_dir) if not inspect else None
     if registration and _quit_changed(*registration):
         return None
+    owner = _WidgetOwner(data_dir) if not inspect and sys.platform == "win32" else None
+    try:
+        if owner is not None and not owner.select(initial_page):
+            return None
+        return _show_widget(data_dir, initial_page, inspect, registration, owner)
+    finally:
+        if owner is not None:
+            owner.close()
 
+
+def _show_widget(data_dir: Path, initial_page: str, inspect: bool,
+                 registration: tuple[Path, str | None] | None, owner: _WidgetOwner | None) -> dict | None:
     import tkinter as tk
     from tkinter import font, ttk
 
@@ -243,6 +316,8 @@ def show_widget(data_dir: Path, initial_page: str, *, inspect: bool = False) -> 
     state = {"page": initial_page, "document": {}, "readAt": "", "cached": False}
 
     def select(page: str) -> None:
+        if owner is not None and not owner.select(page):
+            return
         state["page"] = page
         paint()
 
@@ -362,7 +437,7 @@ def show_widget(data_dir: Path, initial_page: str, *, inspect: bool = False) -> 
             )):
                 x = margin + index * (span + gap)
                 text(x, offset, heading, face=bold, limit=span)
-                rows = document.get(key, [])
+                rows = [row for row in document.get(key, []) if row["count"]]
                 row_space = max(0, available - line_height - px(7))
                 visible = rows[:row_space // row_min]
                 maximum = max([1, *(row["count"] for row in rows)])
@@ -446,7 +521,7 @@ def show_widget(data_dir: Path, initial_page: str, *, inspect: bool = False) -> 
     else:
         use_fallback_icon()
     if registration is not None:
-        _watch_quit(window, *registration)
+        _watch_quit(window, *registration, owner)
     window.after_idle(refresh)
     try:
         window.mainloop()

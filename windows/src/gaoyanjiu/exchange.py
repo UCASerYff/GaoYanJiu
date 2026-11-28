@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
@@ -22,7 +23,7 @@ from gaoyanjiu.gaoaction import (
     MAX_FILE_BYTES, MAX_MANIFEST_BYTES, decode_json, digest_value, encode_json, envelope, fresh,
     identifier, load_package, payload_parts, read_bytes, regular, safe_parts,
 )
-from gaoyanjiu.ocr_returns import OcrReturns
+from gaoyanjiu.ocr_returns import OcrReturns, retire_owned_payload
 from gaoyanjiu.textutil import extract_text
 from gaoyanjiu.timeutil import format_iso, parse_iso
 from gaoyanjiu.winidentity import version_strings
@@ -584,6 +585,82 @@ class ResearchExchange:
         records.sort(key=lambda row: row["manifest"]["createdAt"], reverse=True)
         return records
 
+    def _ocr_payload_key(self, manifest: dict) -> str:
+        items = sorted((item["id"], item["uti"], item["sha256"].lower(), item["byteCount"],
+                        _extension(item["relativePath"])) for item in manifest["items"])
+        return sha256_bytes(encode_json({"request": identifier(manifest["inReplyTo"]), "items": items}, canonical=True))
+
+    def _ocr_owner(self, record: dict) -> str:
+        return identifier(record.get("ocrPayloadOwner", record["manifest"]["requestID"]))
+
+    def _share_ocr_copy(self, record: dict, receipts: dict) -> bool:
+        if record.get("ocrJobKey") in receipts:
+            return True
+        key = self._ocr_payload_key(record["manifest"])
+        for other in self._records("Incoming"):
+            manifest = other["manifest"]
+            if manifest["action"] != OCR or manifest["kind"] != "result" or self._ocr_payload_key(manifest) != key:
+                continue
+            try:
+                self._stage_payload(other)
+            except (AppError, OSError):
+                continue
+            record["ocrPayloadOwner"] = self._ocr_owner(other)
+            return True
+        return False
+
+    def _retire_ocr_copies(self, branch: str, record: dict, now: datetime, incoming=None) -> None:
+        manifest = record["manifest"]
+        if manifest["action"] != OCR or not self.store.library.writable:
+            return
+        expired = now >= parse_iso(manifest["expiresAt"])
+        if branch == "Outgoing":
+            if not expired:
+                return
+            directory = self._root_path(branch, manifest["requestID"]) / "request.gaoaction"
+            files = [(("payload", *payload_parts(item["relativePath"])), item) for item in manifest["items"]]
+            if record.get("ocrAutoReturn") is True:
+                try:
+                    raw = read_bytes(directory / "manifest.json", MAX_MANIFEST_BYTES)
+                    if decode_json(raw) == manifest:
+                        self.ocr_returns.retire_expired_ticket(identifier(manifest["requestID"]), sha256_bytes(raw),
+                                                              manifest["expiresAt"], now)
+                except (AppError, OSError):
+                    pass
+        else:
+            if manifest["kind"] != "result":
+                return
+            receipts = self._business()
+
+            def eligible(row):
+                envelope_key = "envelope:" + identifier(row["manifest"]["requestID"])
+                if envelope_key in receipts or row.get("ocrJobKey") in receipts:
+                    return False
+                # An interrupted, explicitly approved job or a durable
+                # automatic return remains reviewable beyond the wire TTL.
+                return ("ocrReceivedAt" in row or "ocrReturnedAt" in row or now < parse_iso(row["manifest"]["expiresAt"])
+                        or self._approval(row) is not None)
+
+            if eligible(record):
+                return
+            owner_id = self._ocr_owner(record)
+            rows = incoming if incoming is not None else self._records("Incoming")
+            if any(row["manifest"]["kind"] == "result" and row["manifest"]["action"] == OCR
+                   and self._ocr_owner(row) == owner_id and eligible(row) for row in rows):
+                return
+            owner = next((row for row in rows if identifier(row["manifest"]["requestID"]) == owner_id), None)
+            if (owner is None or owner["manifest"]["kind"] != "result" or owner["manifest"]["action"] != OCR
+                    or self._ocr_payload_key(owner["manifest"]) != self._ocr_payload_key(manifest)):
+                return
+            directory = self._root_path(branch, owner_id)
+            files = [(("payload", str(index)), item) for index, item in enumerate(owner["manifest"]["items"])]
+        for relative, item in files:
+            try:
+                retire_owned_payload(directory, relative, item["byteCount"], item["sha256"].lower())
+            except (AppError, OSError, KeyError, TypeError):
+                # Unexpected paths, replaced files and open handles are left alone.
+                continue
+
     def _stage(self, branch: str, record: dict, payloads: list[tuple[str, bytes]], *, request=False) -> Path:
         manifest = record["manifest"]
         result = self._root_path(branch, manifest["requestID"])
@@ -596,7 +673,7 @@ class ResearchExchange:
             staged.mkdir()
             if request:
                 _package_write(staged / "request.gaoaction", manifest, payloads)
-            else:
+            elif payloads:
                 for index, (_unused, data) in enumerate(payloads):
                     atomic_write(staged / "payload" / str(index), data)
             atomic_write(staged / "record.json", record_data)
@@ -705,7 +782,7 @@ class ResearchExchange:
             self._ocr_waiting.pop(request_id, None)
         if summary["canApply"]:
             fields = ("id", "kind", "action", "inReplyTo", "status", "providerStatus", "createdAt",
-                      "expiresAt", "sourceDocumentIDs", "sourceNames", "canApply", "autoReturned")
+                      "expiresAt", "sourceDocumentIDs", "sourceNames", "canApply", "autoReturned", "durableReview")
             self._ocr_pending[summary["id"]] = {key: summary[key] for key in fields}
         else:
             self._ocr_pending.pop(summary["id"], None)
@@ -748,12 +825,14 @@ class ResearchExchange:
                         continue
                     if branch == "Incoming":
                         if manifest["kind"] == "result":
+                            self._retire_ocr_copies(branch, record, now)
                             self._note_ocr_return(self._summary(record))
-                    elif (manifest["kind"] == "request" and record.get("ocrAutoReturn") is True
-                          and request_id not in self._ocr_received):
-                        fresh(manifest, now)
-                        if self.ocr_returns.ticket(request_id, now) is not None:
-                            self._ocr_waiting[request_id] = parse_iso(manifest["expiresAt"])
+                    elif manifest["kind"] == "request":
+                        self._retire_ocr_copies(branch, record, now)
+                        if record.get("ocrAutoReturn") is True and request_id not in self._ocr_received:
+                            fresh(manifest, now)
+                            if self.ocr_returns.ticket(request_id, now) is not None:
+                                self._ocr_waiting[request_id] = parse_iso(manifest["expiresAt"])
                 except (AppError, KeyError, OSError):
                     continue
 
@@ -768,9 +847,11 @@ class ResearchExchange:
                 row = self._ocr_pending[result_id]
                 if "envelope:" + result_id in receipts:
                     self._ocr_pending.pop(result_id)
-                elif not row["autoReturned"] and row["status"] != "interrupted" and parse_iso(row["expiresAt"]) <= now:
+                elif not row["durableReview"] and row["status"] != "interrupted" and parse_iso(row["expiresAt"]) <= now:
                     # A failed approved import can still be resumed with the saved intent.
-                    self._note_ocr_return(self._summary(self._record("Incoming", result_id)))
+                    record = self._record("Incoming", result_id)
+                    self._retire_ocr_copies("Incoming", record, now)
+                    self._note_ocr_return(self._summary(record))
         pending = sorted(self._ocr_pending.values(), key=lambda row: row["createdAt"], reverse=True)
         return {"waiting": bool(self._ocr_waiting) or any(scan is not False for scan in self._ocr_scans.values()),
                 "pending": pending[:OCR_PENDING_LIMIT]}
@@ -778,7 +859,7 @@ class ResearchExchange:
     def ocr_returns_state(self) -> dict:
         if self.store.library.data is None:
             return {"waiting": False, "pending": []}
-        with self._ocr_lock:
+        with REVIEW_LOCK, self._ocr_lock:
             now = self.store.clock()
             self._discover_ocr_returns(now)
             return self._ocr_state(now)
@@ -787,7 +868,7 @@ class ResearchExchange:
         if self.store.library.data is None or not self._ocr_poll_lock.acquire(blocking=False):
             return self.ocr_returns_state()
         try:
-            with self._ocr_lock:
+            with REVIEW_LOCK, self._ocr_lock:
                 now = self.store.clock()
                 self._discover_ocr_returns(now)
                 self._ocr_state(now)
@@ -799,7 +880,7 @@ class ResearchExchange:
                     self.receive_ocr_return(request_id)
                 except (AppError, OSError):
                     continue
-            with self._ocr_lock:
+            with REVIEW_LOCK, self._ocr_lock:
                 return self._ocr_state(self.store.clock())
         finally:
             self._ocr_poll_lock.release()
@@ -877,6 +958,13 @@ class ResearchExchange:
                     record["outputs"], record["warnings"] = _ocr_result(orphan, items, session["bindings"],
                                                                          automatic=auto_session is not None)
                     record["sources"] = _ocr_review_sources(manifest["provenance"], session["bindings"], record["outputs"])
+                    if record["outputs"]:
+                        try:
+                            _, intent = self._ocr_plan(self.store._view(), record)
+                            record["ocrJobKey"] = self._job_key(intent)
+                        except AppError:
+                            # An unavailable original remains reviewable through the manual path.
+                            pass
                 elif action == EDIT:
                     if items or manifest["references"]:
                         raise _error("invalid_parameters", "打开文档的回执不能附带编辑副本。")
@@ -897,11 +985,20 @@ class ResearchExchange:
                 fresh(auto_session["manifest"], accepted)
                 fresh(manifest, accepted)
                 record["ocrReturnedAt"] = format_iso(accepted)
+            if manifest["kind"] == "result" and manifest["action"] == OCR and manifest["status"] in ("completed", "partial") and items:
+                accepted = self.store.clock()
+                fresh(manifest, accepted)
+                record["ocrReceivedAt"] = format_iso(accepted)
             if saved is None:
-                self._stage("Incoming", record, [(item["relativePath"], payload) for item, payload in items])
+                share = manifest["kind"] == "result" and manifest["action"] == OCR and items and self._share_ocr_copy(record, self._business())
+                self._stage("Incoming", record, [] if share else [(item["relativePath"], payload) for item, payload in items])
             elif "ocrReturnedAt" not in saved:
                 # The same bytes may already be staged by the manual import route.
-                self._stage_payload(saved)
+                if "ocrPayloadOwner" in saved:
+                    record["ocrPayloadOwner"] = saved["ocrPayloadOwner"]
+                receipts = self._business()
+                if "envelope:" + result_id not in receipts and record.get("ocrJobKey") not in receipts:
+                    self._stage_payload(saved)
                 encoded = encode_json(record)
                 if len(encoded) > MAX_REVIEW_METADATA:
                     raise AppError("payload_too_large")
@@ -929,7 +1026,8 @@ class ResearchExchange:
             manifest["action"] in (OCR, CHOOSE) and manifest.get("status") in ("completed", "partial")
             and bool(manifest["items"] or manifest["references"])
         )
-        expired = "ocrReturnedAt" not in record and self.store.clock() >= parse_iso(manifest["expiresAt"])
+        durable_review = "ocrReceivedAt" in record or "ocrReturnedAt" in record
+        expired = not durable_review and self.store.clock() >= parse_iso(manifest["expiresAt"])
         approved = self._approval(record) if not applied else None
         resume = approved is not None and not applied
         folder_id = approved["intent"].get("folderID", "") if resume else record.get("folderID", "")
@@ -954,6 +1052,7 @@ class ResearchExchange:
                                             if "sourceDocumentID" in row]
             summary["sourceNames"] = [row["sourceName"] for row in sources]
             summary["autoReturned"] = "ocrReturnedAt" in record
+            summary["durableReview"] = durable_review
         if include_pages:
             summary["outputs"] = record["outputs"]
             summary["sources"] = sources if manifest["action"] == OCR else []
@@ -962,17 +1061,28 @@ class ResearchExchange:
         return summary
 
     def overview(self) -> dict:
-        return {"incoming": [self._summary(row) for row in self._records("Incoming")[:100]],
+        with REVIEW_LOCK:
+            incoming = self._records("Incoming")
+            outgoing = self._records("Outgoing")
+            now = self.store.clock()
+            for row in incoming[:100]:
+                self._retire_ocr_copies("Incoming", row, now, incoming)
+            for row in outgoing[:100]:
+                self._retire_ocr_copies("Outgoing", row, now)
+        return {"incoming": [self._summary(row) for row in incoming[:100]],
                 "outgoing": [{"id": identifier(row["manifest"]["requestID"]), "action": row["manifest"]["action"],
                               "createdAt": row["manifest"]["createdAt"], "expiresAt": row["manifest"]["expiresAt"],
                               "targetBundleID": row["manifest"]["targetBundleID"],
                               "path": str(self._root_path("Outgoing", row["manifest"]["requestID"]) / "request.gaoaction")}
-                             for row in self._records("Outgoing")[:100]],
+                             for row in outgoing[:100]],
                 "folders": [{"id": folder["id"], "name": folder["name"], "libraryKind": folder.get("libraryKind")}
                             for folder in self.store._view()["documentFolders"]]}
 
     def review(self, value: str) -> dict:
-        return self._summary(self._record("Incoming", value), True)
+        with REVIEW_LOCK:
+            row = self._record("Incoming", value)
+            self._retire_ocr_copies("Incoming", row, self.store.clock())
+            return self._summary(row, True)
 
     def ocr_source(self, value: str, source_item_id: str) -> tuple[dict, str]:
         result = self._record("Incoming", value)["manifest"]
@@ -993,10 +1103,19 @@ class ResearchExchange:
         return {"path": str(folder)}
 
     def _stage_payload(self, record: dict) -> list[tuple[dict, bytes]]:
-        incoming = self._root_path("Incoming", record["manifest"]["requestID"]) / "payload"
+        manifest = record["manifest"]
+        owner_id = self._ocr_owner(record)
+        owner = record
+        if "ocrPayloadOwner" in record:
+            owner = self._record("Incoming", owner_id)
+            if (manifest["kind"] != "result" or manifest["action"] != OCR or "ocrPayloadOwner" in owner
+                    or self._ocr_payload_key(owner["manifest"]) != self._ocr_payload_key(manifest)):
+                raise AppError("request_conflict", 409)
+        incoming = self._root_path("Incoming", owner_id) / "payload"
+        positions = {item["id"]: index for index, item in enumerate(owner["manifest"]["items"])}
         output = []
-        for index, item in enumerate(record["manifest"]["items"]):
-            payload = read_bytes(incoming / str(index), MAX_FILE_BYTES, item["byteCount"])
+        for item in manifest["items"]:
+            payload = read_bytes(incoming / str(positions[item["id"]]), MAX_FILE_BYTES, item["byteCount"])
             if sha256_bytes(payload) != item["sha256"].lower():
                 raise AppError("checksum_mismatch")
             output.append((item, payload))
@@ -1078,24 +1197,38 @@ class ResearchExchange:
             key = "envelope:" + result_id
             if key in receipts:
                 if receipts[key].get("status") == "completed" and (not folder_id or folder_id == receipts[key].get("folderID")):
+                    if action == OCR:
+                        completed = receipts[key]
+                        job = receipts.get(completed.get("jobKey")) or next(
+                            (entry for name, entry in receipts.items()
+                             if name.startswith("job:") and entry["id"] == completed["id"]), None)
+                        if job is None:
+                            raise AppError("request_conflict", 409)
+                        self._validate_saved(data, job)
+                        with suppress(AppError, OSError):
+                            self._retire_ocr_copies("Incoming", record, self.store.clock())
                     return {"duplicate": True, **receipts[key]["counts"]}
                 raise AppError("request_conflict", 409)
             reserved = self._approval(record)
-            if reserved is None and "ocrReturnedAt" not in record:
+            if reserved is None and "ocrReceivedAt" not in record and "ocrReturnedAt" not in record:
                 fresh(manifest, self.store.clock())
             provider_status = manifest.get("status")
             if manifest["kind"] == "result" and (action == EDIT or provider_status not in ("completed", "partial")):
                 raise AppError("invalid_parameters")
             if reserved is None and (provider_status == "partial" or record["warnings"]) and accept_partial is not True:
                 raise _error("needs_confirmation", "请明确确认部分结果和缺失来源信息。")
-            payloads = self._stage_payload(record)
-            if not payloads and not manifest["references"]:
-                raise AppError("invalid_parameters")
             if action == OCR:
-                plan, intent = self._ocr_plan(data, record, payloads)
+                _, intent = self._ocr_plan(data, record)
+                if self._job_key(intent) in receipts:
+                    plan = []
+                else:
+                    plan, _ = self._ocr_plan(data, record, self._stage_payload(record))
                 folder_id = ""
                 selected_copies = []
             else:
+                payloads = self._stage_payload(record)
+                if not payloads and not manifest["references"]:
+                    raise AppError("invalid_parameters")
                 expected = reserved["intent"].get("folderID", "") if reserved else record.get("folderID", "")
                 if expected and any(folder.get("id") == expected for folder in data["documentFolders"]):
                     if folder_id and expected != folder_id:
@@ -1105,7 +1238,7 @@ class ResearchExchange:
                 plan, intent, selected_copies = self._file_plan(data, record, payloads, folder_id, selected, reserved)
             if reserved and reserved["intent"] != intent:
                 raise AppError("request_conflict", 409)
-            job_key = "job:" + sha256_bytes(encode_json(intent, canonical=True))
+            job_key = self._job_key(intent)
             job = receipts.get(job_key)
             if job:
                 self._validate_saved(data, job)
@@ -1131,14 +1264,24 @@ class ResearchExchange:
                     self.store.library.open()
                     raise
             receipts[key] = {"id": receipt_id, "status": "completed", "manifestSHA256": record["manifestSHA256"],
-                             "counts": counts, "folderID": folder_id, "savedAt": format_iso(self.store.clock())}
+                             "counts": counts, "folderID": folder_id, "savedAt": format_iso(self.store.clock()),
+                             "jobKey": job_key}
             try:
                 self._commit()
             except Exception:
                 self.store.library.open()
                 raise
             self._discard_approval(record, len(selected_copies))
+            if action == OCR:
+                with suppress(AppError, OSError):
+                    now = self.store.clock()
+                    self._retire_ocr_copies("Incoming", record, now)
+                    self._retire_ocr_copies("Outgoing", self._record("Outgoing", manifest["inReplyTo"]), now)
             return {"duplicate": job is not None, **counts}
+
+    @staticmethod
+    def _job_key(intent: dict) -> str:
+        return "job:" + sha256_bytes(encode_json(intent, canonical=True))
 
     def _approval(self, record) -> dict | None:
         folder = self._root_path("Incoming", record["manifest"]["requestID"]) / "Approved"
@@ -1178,11 +1321,12 @@ class ResearchExchange:
             if document.get("sha256") != row["sha256"] or sha256_bytes(read_bytes(self.store._document_path(document), MAX_FILE_BYTES)) != row["sha256"]:
                 raise AppError("request_conflict", 409)
 
-    def _ocr_plan(self, data, record, payloads) -> tuple[list, dict]:
+    def _ocr_plan(self, data, record, payloads=None) -> tuple[list, dict]:
         manifest = record["manifest"]
         session = self._record("Outgoing", manifest["inReplyTo"])
         bindings = {binding["itemID"]: binding for binding in session["bindings"]}
-        content = {item["id"]: (item, payload) for item, payload in payloads}
+        content = ({item["id"]: (item, payload) for item, payload in payloads} if payloads is not None
+                   else {item["id"]: (item, None) for item in manifest["items"]})
         plan = []
         output_intents = []
         for output in sorted(record["outputs"], key=lambda row: row["itemID"]):

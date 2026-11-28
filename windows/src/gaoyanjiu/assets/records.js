@@ -112,7 +112,7 @@ async function pageWorks(_page, query) {
   const body = (records ? visible.length : works.length) ? (records ? workIndex(visible, query) :
     el("div", "catalog-analysis",
       chart(tr("成果类别", "Works by category"), "", analytics.categories),
-      chart(tr("期刊论文署名", "Journal article authorship"), "", analytics.authorPositions, {mark: "teal"}),
+      chart(tr("署名分布", "Authorship distribution"), "", analytics.authorPositions, {mark: "teal"}),
       chart(tr("年度趋势", "Works by year"), "", yearsForWorks(works), {mark: "teal"}))) :
     emptyState("seal", filtered ? tr("没有匹配的成果", "No matching works") : tr("还没有成果", "No works yet"),
       filtered ? tr("可调整筛选或尝试其他标题、作者和编号。", "Adjust filters or try another title, author or identifier.") : "",

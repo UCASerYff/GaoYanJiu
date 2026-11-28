@@ -57,6 +57,17 @@ TEXT_LIMIT = 100_000
 SUBMISSION_ACTION_LIMIT = 240
 
 
+def _protected_legacy_trash_ids(items: list[dict]) -> set[str]:
+    # A duplicate ID must not make a protected item mutable through another row.
+    return {
+        item["id"] for item in items
+        if isinstance(item.get("id"), str) and (
+            item.get("kind") in ("project", "funding", "fundingRecord")
+            or item.get("project") is not None or item.get("funding") is not None
+        )
+    }
+
+
 def _clean(value: str, limit: int = 500) -> str:
     text = str(value or "").strip()
     if len(text) > limit:
@@ -1086,12 +1097,20 @@ class ResearchStore:
         move_terrain(self._data(), source_plot_id, destination_plot_id)
         self._commit()
 
-    def history(self) -> dict:
-        data = self.library.data or {}
-        return {
-            "projects": list(data.get("projects") or []),
-            "fundingRecords": list(data.get("fundingRecords") or []),
-        }
+    def trash_view(self) -> list[dict]:
+        items = (self.library.data or {}).get("trashItems") or []
+        protected = _protected_legacy_trash_ids(items)
+        ordered = sorted(items, key=lambda item: str(item.get("deletedAt") or ""), reverse=True)
+        return [
+            {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "title": item.get("title"),
+                "deletedAt": item.get("deletedAt"),
+                "readOnly": not isinstance(item.get("id"), str) or item["id"] in protected,
+            }
+            for item in ordered
+        ]
 
     def search(self, query: str) -> dict:
         return {
@@ -1267,6 +1286,8 @@ class ResearchStore:
     def restore(self, trash_id: str) -> None:
         data = self._data()
         item = _find(data["trashItems"], "id", trash_id)
+        if trash_id in _protected_legacy_trash_ids(data["trashItems"]):
+            raise AppError("archived_read_only", 409)
         self._restore_written: list[Path] = []
         kind = item.get("kind")
         if kind == "submission":
@@ -1330,16 +1351,6 @@ class ResearchStore:
                 raise AppError("conflict", 409)
             self._restore_files(item["id"], destination, [attachment["storedName"]])
             parent.setdefault("attachments", []).append(attachment)
-        elif kind == "project":
-            project = item.get("project") or {}
-            if any(existing.get("id") == project.get("id") for existing in data["projects"]):
-                raise AppError("conflict", 409)
-            data["projects"].append(project)
-        elif kind == "funding":
-            record = item.get("funding") or {}
-            if any(existing.get("id") == record.get("id") for existing in data["fundingRecords"]):
-                raise AppError("conflict", 409)
-            data["fundingRecords"].append(record)
         else:
             raise AppError("invalid_field")
         data["trashItems"] = [existing for existing in data["trashItems"] if existing.get("id") != trash_id]
@@ -1379,6 +1390,8 @@ class ResearchStore:
         data = self._data()
         if not any(item.get("id") == trash_id for item in data["trashItems"]):
             raise AppError("not_found", 404)
+        if trash_id in _protected_legacy_trash_ids(data["trashItems"]):
+            raise AppError("archived_read_only", 409)
         data["trashItems"] = [item for item in data["trashItems"] if item.get("id") != trash_id]
         self._commit()
         shutil.rmtree(self.library.root / "TrashStorage" / trash_id, ignore_errors=True)
@@ -1386,9 +1399,13 @@ class ResearchStore:
     def purge_expired(self, days: int = 30) -> int:
         data = self._data()
         cutoff = self.clock() - timedelta(days=days)
+        protected = _protected_legacy_trash_ids(data["trashItems"])
         removed = []
         kept = []
         for item in data["trashItems"]:
+            if not isinstance(item.get("id"), str) or item["id"] in protected:
+                kept.append(item)
+                continue
             try:
                 deleted = parse_iso(str(item.get("deletedAt") or ""))
             except ValueError:
